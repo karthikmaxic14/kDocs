@@ -61,6 +61,10 @@ Development has been done on Windows 11 with Node 21 and Microsoft Word installe
 | `verify/verify-export.cjs`, `verify-pagebreaks.cjs` | Produce sample `.docx` files (no PASS/FAIL output) |
 | `README.md` | Older handoff: background, pagination rationale, strategic notes |
 | `docs/00-original-brainstorm.docx` | Original product brainstorm |
+| `docs/DEPLOYMENT.md` | How to deploy, configure, upgrade, roll back, back up, restore and monitor; plus the security checklist |
+| `Dockerfile`, `deploy/` | Production image; Compose stack (Caddy, app, PostgreSQL, backups); backup and restore scripts |
+| `.github/workflows/ci.yml` | CI: editor checks, API tests, image build |
+| `backend/` | The Spring Boot API: see `backend/README.md` and §3.7 |
 
 ### Sections inside `WordDocumentEditor.jsx`
 
@@ -226,7 +230,27 @@ The editor takes three optional props. With none, it behaves exactly as before: 
 
 ### 3.7 Backend (`backend/`)
 
-- **Status:** Milestones 1 (foundation), 2 (authentication), 3 (organizations and workspaces) and 4 (documents) are done.
+- **Status:** Milestones 1–6 are done: foundation, authentication, organizations and workspaces, documents, the app connected to them, and deployment readiness. **How to deploy, back up, upgrade and roll back is in `docs/DEPLOYMENT.md`.**
+- **Production (Milestone 6):**
+  - **One deployable:** the API also serves the built editor (`StaticWebConfig`; `/assets` cached for a year, `index.html` revalidated), so it's same-origin with no CORS.
+  - **`prod` profile (`application-prod.yml`):**
+    - required settings are checked before anything starts (`ProductionSettingsCheck`), and there's no throwaway signing key (`require-jwt-secret`);
+    - Flyway is strict about newer schemas (`ignore-migration-patterns: ""`), so an older release refuses a database a newer one migrated;
+    - forwarded headers are trusted (it runs behind the proxy only), Swagger is off, health details are hidden, logs are JSON (ECS), and shutdown is graceful.
+  - **Every response:** a Content Security Policy (scripts and connections same-origin; inline styles and `data:`/`blob:` pictures allowed because the editor needs them; no framing), plus `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` and `Permissions-Policy`.
+  - **Request ids:** `RequestIdFilter` adds `X-Request-Id` to every response; the id is also in every log line and every error body.
+  - **Containers:**
+    - `Dockerfile` (Node build, then Maven build, then a non-root JRE 21 image with a health check);
+    - `deploy/docker-compose.prod.yml` (Caddy HTTPS proxy, app, PostgreSQL 18, nightly backup);
+    - `deploy/backup/backup.sh` and `restore.sh`.
+  - **CI:** `.github/workflows/ci.yml` runs the editor checks, `mvn verify`, and the image build.
+  - **Verified on the dev machine (no Docker there):**
+    - the real jar in the prod profile refuses to start without required settings, and names them;
+    - it serves the editor, and a full browser flow ran under the CSP with zero violations;
+    - backup → restore into a scratch database matched row for row;
+    - an older release refused a newer schema.
+
+  The Docker image itself is built by CI, not locally.
 - **Documents:**
   - create, list (search and paging), get, save content, rename, duplicate, soft delete, versions, audit log;
   - drafts are stored unchanged in JSONB, up to 20 MB, with pictures embedded for now;

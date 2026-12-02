@@ -42,7 +42,8 @@ public class ProblemAuthHandlers implements AuthenticationEntryPoint, AccessDeni
     res.setCharacterEncoding("UTF-8");
     res.getWriter().write("{\"type\":\"about:blank\",\"title\":" + q(title) + ",\"status\":" + status
         + ",\"detail\":" + q(detail) + ",\"instance\":" + q(req.getRequestURI()) + ",\"code\":" + q(code)
-        + ",\"timestamp\":" + q(Instant.now().toString()) + "}");
+        + ",\"timestamp\":" + q(Instant.now().toString())
+        + (org.slf4j.MDC.get("requestId") != null ? ",\"requestId\":" + q(org.slf4j.MDC.get("requestId")) : "") + "}");
   }
 
   /** JSON string literal. */

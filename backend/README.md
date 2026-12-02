@@ -2,7 +2,7 @@
 
 The backend for Karthik Docs: Java 21, Spring Boot 4.2, PostgreSQL 18, Flyway, built with Maven. It's a modular monolith: each feature area gets its own package under `com.karthikdocs`.
 
-**Status:** Milestones 1–4 done: foundation, authentication, organizations and workspaces, and documents. The app (Milestone 5) loads and saves documents through it.
+**Status:** Milestones 1–4 done (foundation, authentication, organizations and workspaces, documents); the app (Milestone 5) loads and saves documents through it; production setup (Milestone 6) is described in `../docs/DEPLOYMENT.md`.
 
 ## Run it
 

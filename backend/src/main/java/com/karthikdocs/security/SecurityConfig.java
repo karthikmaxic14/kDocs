@@ -15,6 +15,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -43,7 +44,17 @@ public class SecurityConfig {
                 "/v3/api-docs", "/v3/api-docs/**", "/swagger-ui.html", "/swagger-ui/**", "/error").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login",
                 "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
+            /* The editor's own files (when this process serves the built app). */
+            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/*.ico", "/*.png", "/*.svg",
+                "/*.webmanifest", "/*.txt").permitAll()
             .anyRequest().authenticated())
+        .headers(h -> h
+            /* The editor needs inline styles (it builds its stylesheet at runtime) and
+               data:/blob: pictures; scripts and connections stay same-origin, and no
+               one may frame the app. */
+            .contentSecurityPolicy(csp -> csp.policyDirectives(CONTENT_SECURITY_POLICY))
+            .referrerPolicy(r -> r.policy(ReferrerPolicyHeaderWriter.ReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN))
+            .permissionsPolicyHeader(p -> p.policy("camera=(), microphone=(), geolocation=(), payment=()")))
         .oauth2ResourceServer(o -> o
             .jwt(Customizer.withDefaults())
             .authenticationEntryPoint(problems)
@@ -53,6 +64,19 @@ public class SecurityConfig {
             .accessDeniedHandler(problems));
     return http.build();
   }
+
+  static final String CONTENT_SECURITY_POLICY = String.join("; ",
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
+      "connect-src 'self'",
+      "frame-src 'self' blob:",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'none'");
 
   /** BCrypt today; the {id} prefix lets the algorithm change later without breaking stored hashes. */
   @Bean
@@ -67,7 +91,7 @@ public class SecurityConfig {
     cors.setAllowedOrigins(props.corsAllowedOrigins());
     cors.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
     cors.setAllowedHeaders(List.of("Authorization", "Content-Type", "If-Match", AuthController.CSRF_HEADER));
-    cors.setExposedHeaders(List.of("ETag", "Retry-After", "Location"));
+    cors.setExposedHeaders(List.of("ETag", "Retry-After", "Location", "X-Request-Id"));
     cors.setAllowCredentials(true);
     cors.setMaxAge(Duration.ofHours(1));
     UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

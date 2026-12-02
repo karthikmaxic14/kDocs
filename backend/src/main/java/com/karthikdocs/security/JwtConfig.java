@@ -33,9 +33,13 @@ public class JwtConfig {
   private static final Logger log = LoggerFactory.getLogger(JwtConfig.class);
 
   @Bean
-  SecretKey jwtSigningKey(AuthProperties props) {
+  public SecretKey jwtSigningKey(AuthProperties props) {
     byte[] key;
     if (props.jwtSecret() == null || props.jwtSecret().isBlank()) {
+      if (props.requireJwtSecret()) {
+        throw new IllegalStateException("APP_JWT_SECRET is required in this environment (32+ random bytes, "
+            + "e.g. `openssl rand -base64 48`). Refusing to start with a throwaway signing key.");
+      }
       key = new byte[32];
       new SecureRandom().nextBytes(key);
       log.warn("APP_JWT_SECRET is not set: using a random signing key for this run. "

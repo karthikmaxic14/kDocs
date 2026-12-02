@@ -11,6 +11,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  *
  * @param jwtSecret       HMAC key for access tokens (≥ 32 bytes). Set APP_JWT_SECRET; when
  *                        empty a random key is generated at startup (tokens then die on restart).
+ * @param requireJwtSecret refuse to start without jwtSecret (the prod profile sets this)
  * @param issuer          "iss" claim written and required on access tokens
  * @param accessTokenTtl  access-token lifetime (default 15 minutes)
  * @param refreshTokenTtl refresh-token lifetime; each rotation starts a new period (default 14 days)
@@ -21,6 +22,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 @ConfigurationProperties("app.auth")
 public record AuthProperties(
     @DefaultValue("") String jwtSecret,
+    @DefaultValue("false") boolean requireJwtSecret,
     @DefaultValue("karthik-docs") String issuer,
     @DefaultValue("15m") Duration accessTokenTtl,
     @DefaultValue("14d") Duration refreshTokenTtl,

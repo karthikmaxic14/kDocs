@@ -10,3 +10,7 @@ verify/*.pdf
 
 # Word's lock files for open documents
 ~$*
+
+# deployment: real secrets and backup files stay on the server
+deploy/.env
+deploy/backups/

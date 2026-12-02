@@ -73,6 +73,8 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         pd.setProperty("code", defaultCode(status));
       }
       pd.setProperty("timestamp", Instant.now().toString());
+      String requestId = org.slf4j.MDC.get(com.karthikdocs.common.web.RequestIdFilter.MDC_KEY);
+      if (requestId != null) pd.setProperty("requestId", requestId);   // quote it in support requests
       String path = request.getDescription(false).replaceFirst("^uri=", "");
       if (pd.getInstance() == null && !path.isBlank()) {
         pd.setInstance(URI.create(path));

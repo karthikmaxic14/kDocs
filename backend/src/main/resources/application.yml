@@ -1,9 +1,19 @@
 server:
-  port: 8080
+  port: ${SERVER_PORT:8080}
+  # Finish in-flight requests (a save!) before stopping.
+  shutdown: graceful
 
 spring:
   application:
     name: karthik-docs-api
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  web:
+    resources:
+      # The built editor (npm run build → dist/). Set APP_STATIC_DIR=file:/path/to/dist/
+      # to serve it from this process; StaticWebConfig adds the cache headers.
+      static-locations: ${APP_STATIC_DIR:classpath:/static/}
+      add-mappings: false
   datasource:
     # Local defaults match docker-compose.yml; set DB_URL / DB_USERNAME / DB_PASSWORD elsewhere.
     url: ${DB_URL:jdbc:postgresql://localhost:5432/karthik_docs}
@@ -31,6 +41,10 @@ management:
       show-details: when-authorized
       probes:
         enabled: true
+      group:
+        # Not ready without the database: a load balancer stops sending traffic.
+        readiness:
+          include: readinessState,db
 
 springdoc:
   swagger-ui:
@@ -41,6 +55,8 @@ app:
   auth:
     # 32+ bytes. Unset → a random key per start (fine locally; sign-ins end on restart).
     jwt-secret: ${APP_JWT_SECRET:}
+    # The prod profile turns this on: no secret, no start.
+    require-jwt-secret: false
     issuer: karthik-docs
     access-token-ttl: 15m
     refresh-token-ttl: 14d

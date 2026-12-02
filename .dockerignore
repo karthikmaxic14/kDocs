@@ -1,0 +1,13 @@
+# Keep the build context small and free of local state.
+.git
+node_modules
+dist
+backend/target
+backend/.local
+backend/*.log
+deploy/backups
+deploy/.env
+verify/_writer.gen.js
+*.docx
+import-*.html
+*.log

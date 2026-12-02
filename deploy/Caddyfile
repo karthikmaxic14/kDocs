@@ -1,0 +1,11 @@
+# HTTPS in front of the app. Caddy gets and renews the certificate for APP_DOMAIN
+# by itself, and passes X-Forwarded-For / -Proto on, which the app trusts
+# (server.forward-headers-strategy in the prod profile).
+{$APP_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+}
