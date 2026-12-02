@@ -203,7 +203,7 @@ Before opening sign-up to the public (not built yet):
 Never publish its port. The app also accepts only inline (`data:`) fonts and pictures.
 
 **Sizing:**
-- **Image:** about 600 MB (Chromium plus fonts).
+- **Image:** about 1.6 GB (Chromium, its libraries and fonts).
 - **Memory:** about 150–250 MB per PDF in flight (`RENDERER_CONCURRENCY`, default 2).
 - **Speed:** 30 one-page documents take about 20–30 s.
 
