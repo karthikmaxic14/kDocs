@@ -64,6 +64,19 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     return handleExceptionInternal(ex, body, headers, status, request);
   }
 
+  /** An unreadable body: 413 when a compressed upload grows past its limit, otherwise the usual 400. */
+  @Override
+  protected ResponseEntity<Object> handleHttpMessageNotReadable(org.springframework.http.converter.HttpMessageNotReadableException ex,
+      HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+    for (Throwable t = ex; t != null; t = t.getCause()) {
+      if (t instanceof com.karthikdocs.generation.GzipRequestFilter.TooLarge) {
+        return handleApi(new ApiException(HttpStatus.CONTENT_TOO_LARGE, "generation_too_large",
+            "These documents are too large to generate in one job. Try fewer rows at a time."), request);
+      }
+    }
+    return super.handleHttpMessageNotReadable(ex, headers, status, request);
+  }
+
   /** Every problem response gets a stable code, a timestamp and the request path. */
   @Override
   protected ResponseEntity<Object> createResponseEntity(Object body, HttpHeaders headers,

@@ -43,6 +43,11 @@ services:
       APP_AUTH_COOKIE_SECURE: ${APP_AUTH_COOKIE_SECURE:-true}
       APP_GENERATION_RENDERER_URL: http://renderer:3100
       APP_GENERATION_CONCURRENCY: ${RENDERER_CONCURRENCY:-2}
+      # Generation jobs' files, in date folders (yyyy/mm/dd/<job>); kept APP_GENERATION_KEEP_FOR (30 days).
+      APP_GENERATION_STORAGE_DIR: /data/generation
+      APP_GENERATION_KEEP_FOR: ${GENERATION_KEEP_FOR:-30d}
+    volumes:
+      - generated-files:/data/generation
 
   # HTML → PDF with headless Chromium, for "Generate from data". Internal only: no ports.
   # Each PDF renders with JavaScript off and all network requests refused.
@@ -93,5 +98,6 @@ services:
 
 volumes:
   db-data:
+  generated-files:
   caddy-data:
   caddy-config:

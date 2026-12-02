@@ -380,13 +380,28 @@ Every item below was verified in the running app (headless Edge driven by playwr
   - **1 Data:** upload an Excel workbook (`.xlsx` / `.xlsm`, with a sheet picker; read in the browser by `src/generate/xlsx.js`, which shows each cell as Excel formats it: currency, dates, percent, formula results), `.csv` or `.json`; or paste cells from Excel / Sheets (tab-separated), CSV (comma or semicolon, RFC 4180 quotes) or JSON (a list, `{"records": [...]}`, nested objects become `a.b` columns). **CSV template** downloads a header row of the document's variables. Up to 500 records (`MAX_RECORDS`).
   - **2 Match:** each variable → a column (auto-matched ignoring case, spaces and punctuation: `INVOICE_NUMBER` fills `${Invoice number}`), a built-in, the same text for every document, or left as `${…}`. Unused columns are listed.
   - **3 Review:** a table of every record's values; empty ones are flagged, and each row has its own preview.
-  - **Output, separate PDF files (signed in, the default):** `generateFiles` lays every row out (`layoutRecords`), packs the pages (`printHead` inlines the app's fonts; `shareDataUrls` sends each picture once as `kd-asset:N`), starts a server run, follows its progress and downloads the ZIP. File names come from a pattern such as `Invoice ${Invoice number} - ${Client}` (`fileNameFor`; unsafe characters dropped, duplicates numbered). The editor gets this through the `generator` prop, which `DocumentEditorPage` provides.
+  - **Output, separate PDF files (signed in, the default): a background job.**
+    - `generateFiles` lays every row out (`layoutRecords`) and packs the pages: `printHead` inlines the app's fonts, and `shareDataUrls` sends each picture once as `kd-asset:N`.
+    - It uploads them gzip-compressed (`submitGeneration`, which builds the JSON as a Blob of per-record pieces) and shows "Sent to the server". Nothing is downloaded there.
+    - File names come from a pattern such as `Invoice ${Invoice number} - ${Client}` (`fileNameFor`). Unsafe characters are dropped and duplicates numbered.
+    - The editor gets this through the `generator` prop (`{ submit, jobsHref }`), which `DocumentEditorPage` provides.
+  - **Generated files page (`#/generated`, top bar):** `GeneratedFilesPage` lists the person's jobs in the workspace, grouped by day. It shows progress while running (refreshing every 2.5 s), then Download all (ZIP), the file list with single downloads, and Delete.
+  - **Page copies carry only their own page:** `snapshotPages` used to give every page copy the whole stack, so size grew with pages² (a 45-page template × 30 rows came to about 1 GB, which the browser couldn't send, shown as "Can't reach the server").
+    - Each copy now holds its own sheet, plus the body blocks it shows, with a spacer for the blocks above. `measureBlocks` measures the blocks, including pictures that hang out of them.
+    - Checked pixel against the old copies: 7 of 9 pages identical, and on 2 pages one line sits under a pixel differently.
+    - Loose top-level text falls back to whole copies.
   - **Output, one combined PDF:** `generateRecords` opens all of them in the preview, each document starting on a new page, with page labels "3. Initech · 1 / 2", a **Go to document** list and **Back to data**. Local mode has only this output.
-  - **Speed (this PC):** layout runs at about 30 one-page documents a second; 30 PDF files took about 25 s end to end.
+  - **Speed (this PC):** 30 rows × a 43-page template are laid out and sent in about 8 s (0.35 MB compressed); the server made the 1,290 pages about 25 s after Generate.
   - **Where the data goes:** the uploaded file is read in the browser and is never saved with the document; it's remembered while the editor is open. With **Separate PDF files**, the filled-in pages are sent to the server to be printed, and are dropped when the run ends. The result file is deleted after download, or after 30 minutes. The combined-PDF output stays entirely in the browser.
   - **Logic:** `src/generate/records.js` (parse, match, values, file names) and `src/generate/xlsx.js` (workbooks, number and date formats), both pure; checked by `verify/verify-records.mjs` and `verify/verify-xlsx.mjs` (with a real Excel-saved fixture, `verify/fixtures/invoices-excel.xlsx`).
-  - **Server:** `backend/.../generation/` (`GenerationService`: in-memory runs, a ZIP per run, kept 30 min; `PdfRenderer`: the renderer client) and `renderer/server.mjs` (Chromium, JavaScript off, network refused). Tests: `GenerationIntegrationTests` against a fake renderer.
-- **Not built yet:** saved generation "flows" (template + mapping, rerun later), runs started from an API without a browser (the renderer would load the editor's layout itself), run history, email delivery.
+  - **Server:** `backend/.../generation/`:
+    - `GenerationService` handles submit, list, download (one PDF or a streamed ZIP) and delete, and checks access.
+    - `GenerationWorker` is the scheduled worker: it claims a job with `FOR UPDATE SKIP LOCKED`, re-queues jobs after a restart, and runs an hourly expiry.
+    - `GzipRequestFilter` handles compressed uploads, capped once unpacked.
+    - `PdfRenderer` is the client for `renderer/server.mjs`.
+    - Table `generation_jobs` (V5). Files go in `<storage-dir>/yyyy/mm/dd/<job id>/`.
+    - Tests: `GenerationIntegrationTests` (10), against a fake renderer.
+- **Not built yet:** saved generation "flows" (template + mapping, rerun later), jobs started from an API without a browser (the renderer would load the editor's layout itself), scheduled runs at a set time, email delivery.
 - **Layout:** Page setup shows only under the Outline tab, so the Variables list gets the full height.
 - **Gotcha:** this module defines its own `CSS` constant (the stylesheet string), which hides the browser's global `CSS`. Use `window.CSS` for browser CSS APIs.
 

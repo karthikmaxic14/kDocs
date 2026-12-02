@@ -77,14 +77,13 @@ export default function DocumentEditorPage({ id }) {
     setRecovery(rec ? { at: rec.at } : null);
   }, [storage, mount.restore]);
 
-  /* The editor's own report: a save it started, or one refused before reaching the server. */
-  /* Generating PDF files from data runs on the server: the editor lays the pages out, the API makes the PDFs. */
+  /* Generating PDF files from data is a background job on the server: the editor lays the
+     pages out and submits them; the PDFs appear under Generated files when they're ready. */
   const generator = useMemo(() => ({
-    start: (payload) => client.startGeneration(id, payload),
-    status: (runId) => client.getGeneration(runId),
-    cancel: (runId) => client.cancelGeneration(runId),
-    download: (runId) => client.downloadGeneration(runId),
+    submit: (payload) => client.submitGeneration(id, payload),
+    jobsHref: "#/generated",
   }), [id]);
+  /* The editor's own report: a save it started, or one refused before reaching the server. */
   const onSaveState = useCallback((s) => {
     if (s.status === "saving") pendingRef.current = true;
     if (s.status === "failed" && s.error?.code === "forbidden") setStatus({ state: "readonly" });

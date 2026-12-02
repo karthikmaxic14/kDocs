@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 
 /* Hash routes, so the app works from any static host with no server rewrites:
      #/            the documents of the current workspace
-     #/doc/<id>    one document in the editor */
+     #/doc/<id>    one document in the editor
+     #/generated   generated files: your generation jobs, by date */
 export function parseRoute(hash) {
+  if (/^#\/generated\/?$/.test(hash || "")) return { page: "generated" };
   const m = /^#\/doc\/([0-9a-fA-F-]{36})\/?$/.exec(hash || "");
   return m ? { page: "doc", id: m[1].toLowerCase() } : { page: "docs" };
 }

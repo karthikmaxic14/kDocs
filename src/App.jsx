@@ -6,6 +6,7 @@ import { ActiveWorkspaceProvider } from "./workspace/ActiveWorkspace.jsx";
 import AuthPage from "./pages/AuthPage.jsx";
 import DocumentsPage from "./pages/DocumentsPage.jsx";
 import DocumentEditorPage from "./pages/DocumentEditorPage.jsx";
+import GeneratedFilesPage from "./pages/GeneratedFilesPage.jsx";
 import AccountBar from "./components/AccountBar.jsx";
 import { useRoute } from "./router.js";
 
@@ -43,7 +44,8 @@ function Shell() {
   return (
     <div className="kd-app">
       <AccountBar />
-      {route.page === "doc" ? <DocumentEditorPage key={route.id} id={route.id} /> : <DocumentsPage />}
+      {route.page === "doc" ? <DocumentEditorPage key={route.id} id={route.id} />
+        : route.page === "generated" ? <GeneratedFilesPage /> : <DocumentsPage />}
     </div>
   );
 }
@@ -120,6 +122,11 @@ const APP_CSS = `
 .kd-bar-btn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--kd-line-2);border-radius:7px;
  background:#fff;font:inherit;font-size:12.5px;color:var(--kd-ink-2);cursor:pointer;white-space:nowrap}
 .kd-bar-btn:hover:not(:disabled){border-color:#c2c7d1;color:var(--kd-ink)}
+.kd-nav{display:flex;align-items:center;gap:2px;margin-left:6px}
+.kd-nav a{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:7px;color:var(--kd-ink-2);text-decoration:none;font-size:12.5px;white-space:nowrap}
+.kd-nav a:hover{background:#f1f3f6;color:var(--kd-ink)}
+.kd-nav a.on{background:#eef3fd;color:var(--kd-accent);font-weight:600}
+@media (max-width:720px){.kd-nav a{padding:0 7px}.kd-nav a svg{display:none}}
 .kd-bar-btn:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(47,95,208,.18)}
 @media (max-width:640px){.kd-name,.kd-role{display:none}.kd-bar-note{font-size:11.5px}}
 

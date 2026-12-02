@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { LogOut, LogIn, Building2, HardDrive } from "lucide-react";
+import { LogOut, LogIn, Building2, HardDrive, FileText, FolderArchive } from "lucide-react";
 import { useAuth } from "../auth/AuthContext.jsx";
 import { useActiveWorkspace } from "../workspace/ActiveWorkspace.jsx";
-import { navigate } from "../router.js";
+import { navigate, useRoute } from "../router.js";
 
 const ROLE = { OWNER: "Owner", ORG_ADMIN: "Admin", ORG_MEMBER: "Member", WORKSPACE_ADMIN: "Admin", EDITOR: "Editor", VIEWER: "Viewer" };
 
@@ -28,6 +28,7 @@ export default function AccountBar() {
 
 function SignedInBar({ me, busy, setBusy, logout }) {
   const { choices, active, choose } = useActiveWorkspace();
+  const route = useRoute();
   const u = me.user;
   const initials = `${u.firstName?.[0] || ""}${u.lastName?.[0] || ""}`.toUpperCase() || "?";
   return (
@@ -44,6 +45,14 @@ function SignedInBar({ me, busy, setBusy, logout }) {
         </select>
       ) : <span className="kd-bar-note">No workspace yet</span>}
       {active && <span className="kd-role" title="Your role in this workspace">{ROLE[active.ws.role] || active.ws.role}</span>}
+      <nav className="kd-nav" aria-label="Sections">
+        <a href="#/" className={route.page === "generated" ? "" : "on"} aria-current={route.page === "docs" ? "page" : undefined}>
+          <FileText size={14} /> Documents
+        </a>
+        <a href="#/generated" className={route.page === "generated" ? "on" : ""} aria-current={route.page === "generated" ? "page" : undefined}>
+          <FolderArchive size={14} /> Generated files
+        </a>
+      </nav>
       <span className="kd-spring" />
       <span className="kd-user" title={u.email}>
         <span className="kd-avatar" aria-hidden="true">{initials}</span>

@@ -24,7 +24,7 @@ RUN mvn -B -q -DskipTests package && cp target/karthik-docs-api-*.jar /api/app.j
 
 # 3) Runtime: a JRE, the jar, the built editor; not root.
 FROM eclipse-temurin:21-jre-alpine
-RUN addgroup -S app && adduser -S -G app app
+RUN addgroup -S app && adduser -S -G app app  && mkdir -p /data/generation && chown app:app /data/generation
 WORKDIR /app
 COPY --from=api /api/app.jar ./app.jar
 COPY --from=web /web/dist ./public

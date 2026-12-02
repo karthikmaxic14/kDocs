@@ -2684,6 +2684,13 @@ const CSS = `
 p.kwx-gen-hint{margin:0 0 6px}
 @media (max-width:640px){.kwx-gen-out{grid-template-columns:1fr}.kwx-gen-names{grid-template-columns:1fr}.kwx-gen-hint{grid-column:1}}
 .kwx-gen-run{z-index:160}
+.kwx-dlg.kwx-gen-sent{width:min(440px,100%);text-align:center}
+.kwx-gen-sent .kwx-dlg-body{padding:22px 24px 12px}
+.kwx-gen-sent-ico{width:40px;height:40px;margin:0 auto 10px;border-radius:50%;display:grid;place-items:center;background:#e7f6ee;color:#1d7044}
+.kwx-gen-sent h4{margin:0 0 6px;font-size:15px;font-weight:650;color:var(--ink)}
+.kwx-gen-sent p{margin:0;font-size:13px;line-height:1.55;color:var(--ink-2)}
+.kwx-gen-sent .kwx-dlg-foot{justify-content:center}
+a.kwx-btn{text-decoration:none}
 .kwx-gen-runt{margin:2px 0 10px;font-size:13px;color:var(--ink)}
 .kwx-gen-bar{height:6px;border-radius:999px;background:var(--chrome);overflow:hidden;margin-bottom:8px}
 .kwx-gen-bar span{display:block;height:100%;background:var(--accent);transition:width .15s}
@@ -3458,6 +3465,36 @@ function substituteVariables(root, values) {
     edit(sn, sn.data.slice(0, so) + value);
   }
   return changed;
+}
+
+/* Where each top-level block of the page body sits, in the body's own px (zoom undone):
+   its box widened by pictures and positioned things inside it that hang out of it, and
+   `lead`, the spacer height that puts it at the same place when the blocks above are left
+   out. null when the body has loose text at the top level (then nothing is left out). */
+function measureBlocks(pagesEl, body) {
+  if (!pagesEl || !body) return null;
+  if ([...body.childNodes].some((n) => n.nodeType === 3 && n.data.trim())) return null;
+  const br = body.getBoundingClientRect();
+  const z = body.offsetWidth ? br.width / body.offsetWidth : 1;
+  if (!z) return null;
+  const cs = getComputedStyle(body);
+  const inset = parseFloat(cs.borderTopWidth) + parseFloat(cs.paddingTop) || 0;
+  const docTop = (br.top - pagesEl.getBoundingClientRect().top) / z;
+  const items = [...body.children].map((el) => {
+    const r = el.getBoundingClientRect();
+    let top = (r.top - br.top) / z, bottom = (r.bottom - br.top) / z;
+    el.querySelectorAll('img,svg,table,[style*="float"],[style*="position"]').forEach((d) => {
+      const q = d.getBoundingClientRect();
+      if (!q.height) return;
+      top = Math.min(top, (q.top - br.top) / z);
+      bottom = Math.max(bottom, (q.bottom - br.top) / z);
+    });
+    const boxTop = (r.top - br.top) / z;
+    /* Layout positions are multiples of 1/64 px; snap to them so the spacer lands exactly. */
+    const lead = Math.round(Math.max(0, boxTop - inset - (parseFloat(getComputedStyle(el).marginTop) || 0)) * 64) / 64;
+    return { top, bottom, lead };
+  });
+  return { docTop, items };
 }
 
 /* ── Print documents ──
@@ -5915,7 +5952,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
        text node back exactly as it was. The document itself never changes. */
     const filled = values && Object.values(values).some((v) => String(v ?? "").trim() !== "");
     let originals = null;
-    let pageCount, c;
+    let pageCount, c, blocks = null;
     try {
       if (filled) {
         originals = substituteVariables(editRef.current, values);
@@ -5925,6 +5962,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       }
       pageCount = src.querySelectorAll(":scope > .kwx-page").length || pages;
       c = src.cloneNode(true);
+      blocks = measureBlocks(src, editRef.current);
     } finally {
       if (originals) {
         originals.forEach((data, node) => { node.data = data; });
@@ -5938,11 +5976,32 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     c.querySelectorAll("[contenteditable]").forEach((e) => e.removeAttribute("contenteditable"));
     c.querySelectorAll(".active, .sel, .kwx-painting").forEach((e) => e.classList.remove("active", "sel", "kwx-painting"));
     c.querySelectorAll("[id]").forEach((e) => e.removeAttribute("id"));
-    const inner = c.innerHTML;
     const fullH = pageCount * ph + (pageCount - 1) * GAP;
-    const html = Array.from({ length: pageCount }, (_, i) =>
-      `<div class="kwx-pages" style="top:${-i * stride}px;width:${pw}px;height:${fullH}px">${inner}</div>`);
-    return { html, filled: !!filled };
+    const wrap = (i, inner) => `<div class="kwx-pages" style="top:${-i * stride}px;width:${pw}px;height:${fullH}px">${inner}</div>`;
+    /* Each page's copy holds only that page's sheet (its header, footer, border) and the body
+       blocks it shows, with a spacer standing in for the blocks above: the size grows with
+       the page count, not with its square (a 45-page document is 45 small copies, not 45
+       copies of 45 pages). Anything unusual falls back to the whole stack on every page. */
+    const sheets = [...c.children].filter((e) => e.classList.contains("kwx-page"));
+    const docEl = c.querySelector(":scope > .kwx-doc");
+    if (blocks && docEl && sheets.length === pageCount && docEl.children.length === blocks.items.length) {
+      const kids = [...docEl.children].map((k) => k.outerHTML);
+      const rest = [...c.children].filter((e) => e !== docEl && !sheets.includes(e)).map((e) => e.outerHTML).join("");
+      const sheetHtml = sheets.map((s) => s.outerHTML);
+      docEl.replaceChildren();
+      const docOpen = docEl.outerHTML.replace(/<\/div>$/, "");
+      const html = sheetHtml.map((sheet, i) => {
+        const top = i * stride - blocks.docTop, bottom = top + ph;
+        let a = -1, z = -1;
+        blocks.items.forEach((b, k) => { if (b.bottom > top - 1 && b.top < bottom + 1) { if (a < 0) a = k; z = k; } });
+        const body = a < 0 ? "" : (blocks.items[a].lead > 0.5 ? `<div style="height:${blocks.items[a].lead}px;margin:0;padding:0"></div>` : "")
+          + kids.slice(a, z + 1).join("");
+        return wrap(i, `${sheet}${rest}${docOpen}${body}</div>`);
+      });
+      return { html, filled: !!filled };
+    }
+    const inner = c.innerHTML;
+    return { html: Array.from({ length: pageCount }, (_, i) => wrap(i, inner)), filled: !!filled };
   };
   const openPdfPreview = async (values = null) => {
     setMenu(false);
@@ -5965,6 +6024,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     output: generator ? "files" : "combined", pattern: null, error: null,
   });
   const [genRun, setGenRun] = useState(null);                 // { phase, done, total } while generating
+  const [genQueued, setGenQueued] = useState(null);           // { id, total, name } once a job is sent
   const genCancel = useRef(false);
   const genFileRef = useRef(null);
   const genVars = useMemo(() => (gen.open ? templateVarNames() : []), [gen.open, bodyVars, hfVars]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -6059,8 +6119,9 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       name: n === 1 ? `${safeName()} - ${records[0].label}`.replace(/[^\w\-. ]+/g, "").trim() : `${safeName()} (${n} documents)`,
     });
   };
-  /* Separate PDF files, made on the server: lay every record out here, send the pages
-     (fonts and pictures once, shared), follow the run, download the ZIP. */
+  /* Separate PDF files, made on the server as a background job: lay every record out here,
+     send the pages (fonts and pictures once, shared, compressed), and that's it. The job
+     shows up under Generated files, with its PDFs when it's done; this tab can be closed. */
   const generateFiles = async (indices) => {
     const laid = await layoutRecords(indices);
     if (!laid) return;
@@ -6068,7 +6129,6 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       setGenRun(null);
       setGen((g) => ({ ...g, open: true, step: "review", error: message }));
     };
-    let runId = null;
     try {
       setGenRun({ phase: "pack", done: 0, total: laid.length });
       const assets = [], seen = new Map();
@@ -6084,32 +6144,14 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       }));
       const n = records.length;
       if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      const run = await generator.start({ name: `${safeName()} (${n} ${n === 1 ? "document" : "documents"})`, width: pw, height: ph, head, assets, records });
-      runId = run.id;
-      for (let st = run; ; ) {
-        if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
-        setGenRun({ phase: "pdf", done: st.done, total: st.total });
-        if (st.status === "FAILED") { fail(st.error || "The PDF files couldn't be made."); return; }
-        if (st.status === "DONE") break;
-        await new Promise((r) => setTimeout(r, 700));
-        st = await generator.status(runId);
-      }
-      setGenRun({ phase: "download", done: n, total: n });
-      const { blob, fileName } = await generator.download(runId);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      generator.cancel(runId).catch(() => {});      // downloaded: don't keep the file on the server
+      setGenRun({ phase: "upload", done: n, total: n });
+      const job = await generator.submit({ name: `${safeName()} (${n} ${n === 1 ? "document" : "documents"})`, width: pw, height: ph, head, assets, records });
       setGenRun(null);
-      setNote(n === 1 ? `Downloaded ${fileName}.` : `Downloaded ${fileName}: ${n} PDF files.`);
+      setGenQueued({ id: job.id, total: n, name: job.name });
+      setNote(`Sent: ${n} PDF ${n === 1 ? "file is" : "files are"} being made on the server.`);
     } catch (e) {
-      if (runId) generator.cancel(runId).catch(() => {});
       if (e?.cancelled) { setGenRun(null); setNote("Generation cancelled."); setGen((g) => ({ ...g, open: true })); return; }
-      fail(e?.message || "The PDF files couldn't be made.");
+      fail(e?.message || "The job couldn't be sent.");
     }
   };
   const savePdf = async () => {
@@ -6501,7 +6543,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
                         onChange={() => setGen((g) => ({ ...g, output: "files" }))} />
                       <FolderArchive size={18} />
                       <span><b>Separate PDF files</b>
-                        <em>{generator ? `${rows.length} PDF${rows.length === 1 ? "" : "s"}, one per row, downloaded as a ZIP` : "Sign in to make separate files"}</em></span>
+                        <em>{generator ? `${rows.length} PDF${rows.length === 1 ? "" : "s"}, one per row, made in the background; find them under Generated files` : "Sign in to make separate files"}</em></span>
                     </label>
                     <label className={gen.output === "combined" ? "on" : ""}>
                       <input type="radio" name="kwx-gen-out" checked={gen.output === "combined"}
@@ -6581,17 +6623,42 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
             <div className="kwx-dlg-body">
               <p id="kwx-genrun-t" className="kwx-gen-runt">
                 {genRun.phase === "pack" ? "Preparing fonts and pictures…"
-                  : genRun.phase === "pdf" ? `Making PDF files: ${genRun.done} of ${genRun.total}…`
-                  : genRun.phase === "download" ? "Downloading…"
+                  : genRun.phase === "upload" ? `Sending ${genRun.total} ${genRun.total === 1 ? "document" : "documents"} to the server…`
                   : `Laying out document ${genRun.done + 1} of ${genRun.total}…`}
               </p>
-              {genRun.phase === "pdf" && <p className="kwx-gen-hint">On the server. You can keep this open or cancel.</p>}
+              {genRun.phase === "layout" && <p className="kwx-gen-hint">Keep this tab open until they're sent; the server does the rest.</p>}
               <div className="kwx-gen-bar" role="progressbar" aria-valuemin={0} aria-valuemax={genRun.total} aria-valuenow={genRun.done}>
                 <span style={{ width: `${Math.round((genRun.done / genRun.total) * 100)}%` }} />
               </div>
             </div>
             <div className="kwx-dlg-foot">
-              <button type="button" className="kwx-btn" autoFocus onClick={() => { genCancel.current = true; }}>Cancel</button>
+              <button type="button" className="kwx-btn" autoFocus disabled={genRun.phase === "upload"}
+                onClick={() => { genCancel.current = true; }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── A job was sent: it runs on the server; its files appear under Generated files ── */}
+      {genQueued && (
+        <div className="kwx-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) setGenQueued(null); }} onClick={(e) => e.stopPropagation()}>
+          <div className="kwx-dlg kwx-gen-sent" role="dialog" aria-modal="true" aria-labelledby="kwx-gensent-t"
+            onKeyDown={(e) => { if (e.key === "Escape") setGenQueued(null); }}>
+            <div className="kwx-dlg-body">
+              <div className="kwx-gen-sent-ico"><Check size={20} /></div>
+              <h4 id="kwx-gensent-t">Sent to the server</h4>
+              <p>
+                <b>{genQueued.total} PDF {genQueued.total === 1 ? "file is" : "files are"}</b> being made in the background as
+                “{genQueued.name}”. You can keep working or close this tab. They’ll be under <b>Generated files</b>, listed by date.
+              </p>
+            </div>
+            <div className="kwx-dlg-foot">
+              <button type="button" className="kwx-btn" onClick={() => setGenQueued(null)}>Keep editing</button>
+              {generator?.jobsHref && (
+                <a className="kwx-btn solid" href={generator.jobsHref} autoFocus onClick={() => setGenQueued(null)}>
+                  <FolderArchive size={14} /> Open Generated files
+                </a>
+              )}
             </div>
           </div>
         </div>

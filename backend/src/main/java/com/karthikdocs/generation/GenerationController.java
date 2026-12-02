@@ -1,11 +1,12 @@
 package com.karthikdocs.generation;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.UUID;
 
 import com.karthikdocs.generation.GenerationDtos.GenerateRequest;
+import com.karthikdocs.generation.GenerationDtos.GenerationPage;
 import com.karthikdocs.generation.GenerationDtos.GenerationResponse;
-import com.karthikdocs.generation.GenerationService.Result;
 import com.karthikdocs.security.CurrentUser;
 import jakarta.validation.Valid;
 import org.springframework.core.io.FileSystemResource;
@@ -24,14 +25,19 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 /**
- * Generating PDF files from a document and rows of data.
+ * Generation jobs: PDF files made in the background from a document and rows of data.
  *
- * POST   /documents/{id}/generations   start a run (202) → poll GET /generations/{runId}
- * GET    /generations/{runId}/file     the ZIP of PDFs (one PDF for a single document) once DONE
- * DELETE /generations/{runId}          stop a run, or delete its file early
+ * POST   /documents/{id}/generations            queue a job (202); the body may be gzip-compressed
+ * GET    /generations?workspaceId=…             your jobs in a workspace, newest first
+ * GET    /generations/{jobId}                   one job: status, progress, files
+ * GET    /generations/{jobId}/file              all its PDFs as one ZIP
+ * GET    /generations/{jobId}/files/{index}     one PDF
+ * DELETE /generations/{jobId}                   delete the job and its files (stops it if running)
  */
 @RestController
 @RequestMapping("/api/v1")
@@ -46,30 +52,53 @@ public class GenerationController {
   }
 
   @PostMapping("/documents/{documentId}/generations")
-  public ResponseEntity<GenerationResponse> start(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID documentId,
+  public ResponseEntity<GenerationResponse> submit(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID documentId,
       @Valid @RequestBody GenerateRequest req) {
-    GenerationResponse run = generations.start(currentUser.id(jwt), documentId, req);
-    return ResponseEntity.status(HttpStatus.ACCEPTED).header(HttpHeaders.LOCATION, "/api/v1/generations/" + run.id()).body(run);
+    GenerationResponse job = generations.submit(currentUser.id(jwt), documentId, req);
+    return ResponseEntity.status(HttpStatus.ACCEPTED).header(HttpHeaders.LOCATION, "/api/v1/generations/" + job.id()).body(job);
   }
 
-  @GetMapping("/generations/{runId}")
-  public ResponseEntity<GenerationResponse> get(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID runId) {
-    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(generations.get(currentUser.id(jwt), runId));
+  @GetMapping("/generations")
+  public ResponseEntity<GenerationPage> list(@AuthenticationPrincipal Jwt jwt, @RequestParam UUID workspaceId,
+      @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "50") int size) {
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+        .body(generations.list(currentUser.id(jwt), workspaceId, page, size));
   }
 
-  @GetMapping("/generations/{runId}/file")
-  public ResponseEntity<Resource> file(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID runId) {
-    Result r = generations.result(currentUser.id(jwt), runId);
+  @GetMapping("/generations/{jobId}")
+  public ResponseEntity<GenerationResponse> get(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID jobId) {
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(generations.get(currentUser.id(jwt), jobId));
+  }
+
+  @GetMapping("/generations/{jobId}/file")
+  public ResponseEntity<StreamingResponseBody> zip(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID jobId) {
+    UUID userId = currentUser.id(jwt);
+    GenerationResponse job = generations.ready(userId, jobId);   // errors now, before the response starts
+    StreamingResponseBody body = out -> generations.writeZip(userId, jobId, out);
     return ResponseEntity.ok()
-        .contentType(MediaType.parseMediaType(r.contentType()))
-        .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(r.fileName(), StandardCharsets.UTF_8).build().toString())
+        .contentType(MediaType.parseMediaType("application/zip"))
+        .header(HttpHeaders.CONTENT_DISPOSITION, attachment(job.name() + ".zip"))
         .cacheControl(CacheControl.noStore())
-        .body(new FileSystemResource(r.path()));
+        .body(body);
   }
 
-  @DeleteMapping("/generations/{runId}")
-  public ResponseEntity<Void> cancel(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID runId) {
-    generations.cancel(currentUser.id(jwt), runId);
+  @GetMapping("/generations/{jobId}/files/{index}")
+  public ResponseEntity<Resource> file(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID jobId, @PathVariable int index) {
+    Path p = generations.file(currentUser.id(jwt), jobId, index);
+    return ResponseEntity.ok()
+        .contentType(MediaType.APPLICATION_PDF)
+        .header(HttpHeaders.CONTENT_DISPOSITION, attachment(p.getFileName().toString()))
+        .cacheControl(CacheControl.noStore())
+        .body(new FileSystemResource(p));
+  }
+
+  @DeleteMapping("/generations/{jobId}")
+  public ResponseEntity<Void> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID jobId) {
+    generations.delete(currentUser.id(jwt), jobId);
     return ResponseEntity.noContent().build();
+  }
+
+  private static String attachment(String name) {
+    return ContentDisposition.attachment().filename(name, StandardCharsets.UTF_8).build().toString();
   }
 }

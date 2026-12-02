@@ -42,7 +42,16 @@ export function hasAccessToken() {
   return !!accessToken;
 }
 
-async function raw(path, { method = "GET", body, headers = {}, auth = true } = {}) {
+async function raw(path, { method = "GET", body, rawBody, headers = {}, auth = true } = {}) {
+  /* Built before sending: a body too big to build is not a connection problem. */
+  let payload = rawBody;
+  if (payload === undefined && body !== undefined) {
+    try {
+      payload = JSON.stringify(body);
+    } catch {
+      throw new ApiError(413, { detail: "This is too large to send in one go.", code: "too_large" });
+    }
+  }
   let res;
   try {
     res = await fetch(API_BASE + path, {
@@ -50,11 +59,11 @@ async function raw(path, { method = "GET", body, headers = {}, auth = true } = {
       credentials: "same-origin",
       headers: {
         Accept: "application/json",
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(payload !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(auth && accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         ...headers,
       },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: payload,
     });
   } catch {
     throw new ApiError(0, { detail: "Can't reach the server. Check your connection and try again." });
@@ -170,11 +179,34 @@ export const renameDocument = (id, name) => api(`/documents/${encodeURIComponent
 export const duplicateDocument = (id) => api(`/documents/${encodeURIComponent(id)}/duplicate`, { method: "POST" });
 export const deleteDocument = (id) => api(`/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
 
-/* Generating PDF files from a document and rows of data: start a run, follow it, download the result. */
-export const startGeneration = (documentId, payload) =>
-  api(`/documents/${encodeURIComponent(documentId)}/generations`, { method: "POST", body: payload });
-export const getGeneration = (runId) => api(`/generations/${encodeURIComponent(runId)}`);
-export const cancelGeneration = (runId) => api(`/generations/${encodeURIComponent(runId)}`, { method: "DELETE" });
+/* Generation jobs: PDF files made on the server, in the background, from a document and rows of data. */
+
+/** The job's JSON as a Blob built from pieces (one per record), so no single huge string is ever made. */
+function jobBlob(payload) {
+  const { records, ...rest } = payload;
+  const head = JSON.stringify(rest);
+  const parts = [head.slice(0, -1), ',"records":['];
+  records.forEach((r, i) => { if (i) parts.push(","); parts.push(JSON.stringify(r)); });
+  parts.push("]}");
+  return new Blob(parts, { type: "application/json" });
+}
+
+/** Queue a job. The upload is gzip-compressed when the browser can (about ten times smaller). */
+export async function submitGeneration(documentId, payload) {
+  const blob = jobBlob(payload);
+  let rawBody = blob, headers = {};
+  if (typeof CompressionStream !== "undefined") {
+    rawBody = await new Response(blob.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+    headers = { "Content-Encoding": "gzip" };
+  }
+  return api(`/documents/${encodeURIComponent(documentId)}/generations`, { method: "POST", rawBody, headers });
+}
+export const listGenerations = (workspaceId, { page = 0, size = 50 } = {}) =>
+  api(`/generations${q({ workspaceId, page, size })}`);
+export const getGeneration = (jobId) => api(`/generations/${encodeURIComponent(jobId)}`);
+export const deleteGeneration = (jobId) => api(`/generations/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+export const downloadGenerationFile = (jobId, index) =>
+  downloadFile(`/generations/${encodeURIComponent(jobId)}/files/${index}`);
 
 /** A binary download as the signed-in user → { blob, fileName }. Refreshes once on an expired token. */
 export async function downloadFile(path) {

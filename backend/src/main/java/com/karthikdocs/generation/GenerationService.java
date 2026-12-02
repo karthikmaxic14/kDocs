@@ -1,197 +1,220 @@
 package com.karthikdocs.generation;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-import com.karthikdocs.audit.AuditService;
 import com.karthikdocs.common.error.ApiException;
 import com.karthikdocs.document.DocumentService;
 import com.karthikdocs.document.DocumentService.DocumentAccess;
 import com.karthikdocs.generation.GenerationDtos.GenerateRequest;
+import com.karthikdocs.generation.GenerationDtos.GeneratedFile;
+import com.karthikdocs.generation.GenerationDtos.GenerationPage;
 import com.karthikdocs.generation.GenerationDtos.GenerationResponse;
 import com.karthikdocs.generation.GenerationDtos.RecordInput;
+import com.karthikdocs.permission.PermissionService;
 import com.karthikdocs.workspace.WorkspaceRole;
-import jakarta.annotation.PreDestroy;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Generation runs: the editor lays every document out in the browser (the same
- * layout as its preview) and sends the pages here; each becomes a PDF through
- * the internal renderer, and the PDFs go into one ZIP (or one PDF for a single
- * document), kept for {@code keepResultsFor}.
+ * Generation jobs, as people see them: submit one (stored, queued), list yours by date,
+ * follow it, download its PDFs (one, or all as a ZIP), delete it. The work itself is
+ * done in the background by {@link GenerationWorker}.
  *
- * Runs are in memory, on this instance: fine for one app container. A restart
- * drops runs in progress (the editor says so and the user starts again).
- * Only the person who started a run can see or download it.
+ * Files live under {@code storage-dir/yyyy/mm/dd/<job id>/}: the upload (input.json.gz,
+ * deleted when the job ends) and the PDFs. Only the person who made a job can see it.
  */
 @Service
 public class GenerationService {
 
-  private static final Logger log = LoggerFactory.getLogger(GenerationService.class);
   /** kd-asset:N in the HTML → assets[N]. */
-  private static final Pattern ASSET_REF = Pattern.compile("kd-asset:(\\d{1,6})");
-  /** Assets are inline data only: nothing the renderer would have to fetch. */
+  static final Pattern ASSET_REF = Pattern.compile("kd-asset:(\\d{1,6})");
   private static final Pattern DATA_URL_HEAD = Pattern.compile("^data:[\\w.+-]+/[\\w.+-]+(;[\\w.+-]+=[\\w.+-]+)*(;base64)?$");
+  private static final DateTimeFormatter DAY_DIR = DateTimeFormatter.ofPattern("yyyy/MM/dd").withZone(ZoneOffset.UTC);
+  static final String INPUT = "input.json.gz";
 
-  enum Status { QUEUED, RUNNING, DONE, FAILED }
-
-  static final class Job {
-    final UUID id = UUID.randomUUID();
-    final UUID userId;
-    final UUID documentId;
-    final UUID organizationId;
-    final String fileName;
-    final int total;
-    final Instant createdAt;
-    final AtomicInteger done = new AtomicInteger();
-    volatile Status status = Status.QUEUED;
-    volatile String error;
-    volatile Path file;
-    volatile Instant finishedAt;
-    volatile boolean cancelled;
-    volatile GenerateRequest request;     // released once the run ends
-
-    Job(UUID userId, DocumentAccess doc, String fileName, int total, Instant now, GenerateRequest request) {
-      this.userId = userId;
-      this.documentId = doc.id();
-      this.organizationId = doc.organizationId();
-      this.fileName = fileName;
-      this.total = total;
-      this.createdAt = now;
-      this.request = request;
-    }
-
-    boolean finished() {
-      return status == Status.DONE || status == Status.FAILED;
-    }
-  }
-
-  /** A finished run's file, for the download. */
-  public record Result(Path path, String fileName, String contentType) {}
-
-  private final Map<UUID, Job> jobs = new ConcurrentHashMap<>();
+  private final JdbcTemplate jdbc;
+  private final JsonMapper json;
   private final DocumentService documents;
-  private final AuditService audit;
-  private final PdfRenderer renderer;
+  private final PermissionService permissions;
   private final GenerationProperties props;
   private final Clock clock;
-  /** Runs, two at a time; a short queue behind them. */
-  private final ThreadPoolExecutor runs = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(20),
-      r -> named(r, "generation-run"));
-  /** Individual PDFs, shared by all runs. */
-  private final ExecutorService renders;
 
-  public GenerationService(DocumentService documents, AuditService audit, PdfRenderer renderer, GenerationProperties props,
-      Clock clock) {
+  public GenerationService(JdbcTemplate jdbc, JsonMapper json, DocumentService documents, PermissionService permissions,
+      GenerationProperties props, Clock clock) {
+    this.jdbc = jdbc;
+    this.json = json;
     this.documents = documents;
-    this.audit = audit;
-    this.renderer = renderer;
+    this.permissions = permissions;
     this.props = props;
     this.clock = clock;
-    this.renders = Executors.newFixedThreadPool(Math.max(1, props.concurrency()), r -> named(r, "generation-render"));
   }
 
-  private static Thread named(Runnable r, String name) {
-    Thread t = new Thread(r, name);
-    t.setDaemon(true);
-    return t;
-  }
+  // ── submit ────────────────────────────────────────────────────────
 
-  // ── start, progress, download, cancel ─────────────────────────────
-
-  public GenerationResponse start(UUID userId, UUID documentId, GenerateRequest req) {
+  public GenerationResponse submit(UUID userId, UUID documentId, GenerateRequest req) {
     DocumentAccess doc = documents.requireAccess(userId, documentId, WorkspaceRole.VIEWER);
     validate(req);
-    long active = jobs.values().stream().filter(j -> j.userId.equals(userId) && !j.finished()).count();
-    if (active >= props.maxActiveJobsPerUser()) {
+    Integer pending = jdbc.queryForObject(
+        "select count(*) from generation_jobs where created_by = ? and status in ('QUEUED', 'RUNNING')", Integer.class, userId);
+    if (pending != null && pending >= props.maxPendingPerUser()) {
       throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "generation_busy",
-          "You already have documents being generated. Wait for them to finish, then try again.", 10L);
+          "You have " + pending + " jobs waiting or running. Wait for one to finish, then try again.", 30L);
     }
-    int total = req.records().size();
-    String base = safeFileName(req.name(), "Documents");
-    String fileName = total == 1 ? entryNames(req.records()).get(0) : base + ".zip";
-    Job job = new Job(userId, doc, fileName, total, clock.instant(), req);
-    jobs.put(job.id, job);
-    Job j = job;
+    UUID id = UUID.randomUUID();
+    Instant now = clock.instant();
+    String dir = DAY_DIR.format(now) + "/" + id;
+    Path jobDir = storage().resolve(dir);
     try {
-      runs.execute(() -> run(j));
-    } catch (RejectedExecutionException e) {
-      jobs.remove(job.id);
-      throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "generation_queue_full",
-          "Many documents are being generated right now. Please try again in a minute.", 30L);
+      Files.createDirectories(jobDir);
+      try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(jobDir.resolve(INPUT)), 1 << 16)) {
+        json.writeValue(out, req);
+      }
+      jdbc.update("""
+          insert into generation_jobs (id, organization_id, workspace_id, document_id, created_by, name, document_name,
+                                       status, total, storage_dir, created_at)
+          values (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)""",
+          id, doc.organizationId(), doc.workspaceId(), doc.id(), userId, safeFileName(req.name(), "Documents"),
+          truncate(doc.name(), 200), req.records().size(), dir, Timestamp.from(now));
+    } catch (IOException | RuntimeException e) {
+      deleteTree(jobDir);
+      if (e instanceof ApiException a) throw a;
+      throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "generation_not_saved", "The job couldn't be saved. Please try again.");
     }
-    log.info("Generation {} started: {} document(s) from {}", job.id, total, documentId);
-    return view(job);
+    return get(userId, id);
   }
 
-  public GenerationResponse get(UUID userId, UUID jobId) {
-    return view(own(userId, jobId));
+  // ── read ──────────────────────────────────────────────────────────
+
+  /** The caller's jobs in a workspace, newest first. */
+  public GenerationPage list(UUID userId, UUID workspaceId, int page, int size) {
+    permissions.requireWorkspaceRole(userId, workspaceId, WorkspaceRole.VIEWER);
+    int s = Math.max(1, Math.min(size, 100));
+    int p = Math.max(0, page);
+    Long total = jdbc.queryForObject("select count(*) from generation_jobs where created_by = ? and workspace_id = ?",
+        Long.class, userId, workspaceId);
+    List<GenerationResponse> items = jdbc.query(
+        "select * from generation_jobs where created_by = ? and workspace_id = ? order by created_at desc, id limit ? offset ?",
+        (rs, i) -> view(rs), userId, workspaceId, s, (long) p * s);
+    return new GenerationPage(items, p, s, total == null ? 0 : total);
   }
 
-  public Result result(UUID userId, UUID jobId) {
-    Job job = own(userId, jobId);
-    if (job.status != Status.DONE || job.file == null || !Files.exists(job.file)) {
+  public GenerationResponse get(UUID userId, UUID id) {
+    List<GenerationResponse> rows = jdbc.query("select * from generation_jobs where id = ? and created_by = ?",
+        (rs, i) -> view(rs), id, userId);
+    if (rows.isEmpty()) throw notFound();
+    return rows.get(0);
+  }
+
+  /** One PDF of a finished job. */
+  public Path file(UUID userId, UUID id, int index) {
+    GenerationResponse job = ready(userId, id);
+    if (index < 0 || index >= job.files().size()) throw notFound();
+    Path p = jobDir(id).resolve(job.files().get(index).name());
+    if (!Files.isRegularFile(p)) throw gone();
+    return p;
+  }
+
+  /** All PDFs of a finished job as one ZIP, written straight to the response. */
+  public void writeZip(UUID userId, UUID id, OutputStream target) {
+    GenerationResponse job = ready(userId, id);
+    Path dir = jobDir(id);
+    try (ZipOutputStream zip = new ZipOutputStream(target)) {
+      zip.setLevel(1);                                  // PDFs are compressed already
+      for (GeneratedFile f : job.files()) {
+        zip.putNextEntry(new ZipEntry(f.name()));
+        try (InputStream in = Files.newInputStream(dir.resolve(f.name()))) {
+          in.transferTo(zip);
+        }
+        zip.closeEntry();
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  public GenerationResponse ready(UUID userId, UUID id) {
+    GenerationResponse job = get(userId, id);
+    if (job.status().equals("EXPIRED")) throw gone();
+    if (!job.status().equals("DONE")) {
       throw new ApiException(HttpStatus.CONFLICT, "generation_not_ready",
-          job.status == Status.FAILED ? "These documents couldn't be generated." : "The documents aren't ready yet.");
-    }
-    return new Result(job.file, job.fileName, job.total == 1 ? "application/pdf" : "application/zip");
-  }
-
-  /** Stops a run (what's in flight finishes) and deletes its file. */
-  public void cancel(UUID userId, UUID jobId) {
-    Job job = own(userId, jobId);
-    job.cancelled = true;
-    jobs.remove(job.id);
-    deleteQuietly(job.file);
-  }
-
-  private Job own(UUID userId, UUID jobId) {
-    Job job = jobs.get(jobId);
-    if (job == null || !job.userId.equals(userId)) {
-      throw new ApiException(HttpStatus.NOT_FOUND, "generation_not_found",
-          "That generation doesn't exist any more. Finished files are kept for a short time only.");
+          job.status().equals("FAILED") ? "This job failed, so it has no files." : "This job's files aren't ready yet.");
     }
     return job;
   }
 
-  private GenerationResponse view(Job j) {
-    return new GenerationResponse(j.id, j.documentId, j.status.name(), j.total, j.done.get(), j.fileName, j.error,
-        j.createdAt, j.finishedAt);
+  /** Removes a job and its files; a running job stops after the PDFs in flight. */
+  public void delete(UUID userId, UUID id) {
+    String dir = jdbc.query("select storage_dir from generation_jobs where id = ? and created_by = ?",
+        rs -> rs.next() ? rs.getString(1) : null, id, userId);
+    if (dir == null) throw notFound();
+    jdbc.update("delete from generation_jobs where id = ?", id);
+    deleteTree(storage().resolve(dir));
+  }
+
+  private Path jobDir(UUID id) {
+    String dir = jdbc.queryForObject("select storage_dir from generation_jobs where id = ?", String.class, id);
+    return storage().resolve(dir);
+  }
+
+  private GenerationResponse view(ResultSet rs) throws SQLException {
+    List<GeneratedFile> files = new ArrayList<>();
+    JsonNode arr = json.readTree(rs.getString("files"));
+    for (int i = 0; i < arr.size(); i++) {
+      files.add(new GeneratedFile(i, arr.get(i).get("name").asString(), arr.get(i).get("size").asLong()));
+    }
+    return new GenerationResponse(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
+        rs.getObject("document_id", UUID.class), rs.getString("document_name"), rs.getString("name"),
+        rs.getString("status"), rs.getInt("total"), rs.getInt("done"), files, rs.getLong("size_bytes"), rs.getString("error"),
+        instant(rs, "created_at"), instant(rs, "started_at"), instant(rs, "finished_at"), instant(rs, "expires_at"));
+  }
+
+  private static Instant instant(ResultSet rs, String col) throws SQLException {
+    Timestamp t = rs.getTimestamp(col);
+    return t == null ? null : t.toInstant();
+  }
+
+  private static ApiException notFound() {
+    return new ApiException(HttpStatus.NOT_FOUND, "generation_not_found", "That job doesn't exist or isn't yours.");
+  }
+
+  private ApiException gone() {
+    return new ApiException(HttpStatus.GONE, "generation_expired",
+        "These files were deleted: generated files are kept for " + props.keepResultsFor().toDays() + " days.");
   }
 
   // ── validation ────────────────────────────────────────────────────
 
   private void validate(GenerateRequest req) {
     if (req.records().size() > props.maxRecords()) {
-      throw bad("too_many_records", "At most " + props.maxRecords() + " documents can be generated at once.");
+      throw bad("too_many_records", "At most " + props.maxRecords() + " documents can be generated in one job.");
     }
     List<String> assets = req.assets() == null ? List.of() : req.assets();
     long bytes = req.head().length();
@@ -206,7 +229,7 @@ public class GenerationService {
     checkRefs(req.head(), assets.size());
     if (bytes > props.maxRequestBytes()) {
       throw new ApiException(HttpStatus.CONTENT_TOO_LARGE, "generation_too_large",
-          "These documents are too large to generate together. Try fewer at a time.");
+          "These documents are too large to generate in one job. Try fewer rows at a time.");
     }
   }
 
@@ -233,68 +256,12 @@ public class GenerationService {
     return new ApiException(HttpStatus.BAD_REQUEST, code, message);
   }
 
-  // ── the run ───────────────────────────────────────────────────────
+  // ── shared with the worker ────────────────────────────────────────
 
-  private void run(Job job) {
-    if (job.cancelled) return;
-    job.status = Status.RUNNING;
-    GenerateRequest req = job.request;
-    Path file = null;
-    try {
-      file = Files.createTempFile(workDir(), "generation-", job.total == 1 ? ".pdf" : ".zip");
-      if (job.total == 1) {
-        Files.write(file, renderer.render(html(req, req.records().get(0)), req.width(), req.height()));
-        job.done.set(1);
-      } else {
-        writeZip(job, req, file);
-      }
-      if (job.cancelled) {
-        deleteQuietly(file);
-        return;
-      }
-      job.file = file;
-      job.status = Status.DONE;
-      audit.record(job.organizationId, job.userId, "document.generated", "document", job.documentId,
-          Map.of("documents", job.total, "file", job.fileName));
-      log.info("Generation {} done: {} document(s)", job.id, job.total);
-    } catch (Exception e) {
-      deleteQuietly(file);
-      job.status = Status.FAILED;
-      Throwable cause = e instanceof java.util.concurrent.CompletionException && e.getCause() != null ? e.getCause() : e;
-      job.error = cause instanceof PdfRenderer.RenderException ? cause.getMessage() : "The documents couldn't be generated.";
-      log.warn("Generation {} failed after {}/{}: {}", job.id, job.done.get(), job.total, cause.toString());
-    } finally {
-      job.request = null;                 // the page HTML can be large: don't keep it
-      job.finishedAt = clock.instant();
-    }
-  }
-
-  /** Up to {@code concurrency} PDFs at once; each goes into the ZIP as soon as it's ready. */
-  private void writeZip(Job job, GenerateRequest req, Path file) throws IOException {
-    List<String> names = entryNames(req.records());
-    try (OutputStream out = Files.newOutputStream(file); ZipOutputStream zip = new ZipOutputStream(out)) {
-      zip.setLevel(1);                    // PDFs are compressed already
-      List<CompletableFuture<Void>> parts = new ArrayList<>();
-      for (int i = 0; i < req.records().size(); i++) {
-        int n = i;
-        parts.add(CompletableFuture.supplyAsync(() -> {
-          if (job.cancelled || job.status == Status.FAILED) throw new PdfRenderer.RenderException("Stopped.", null);
-          return renderer.render(html(req, req.records().get(n)), req.width(), req.height());
-        }, renders).thenAccept(pdf -> {
-          synchronized (zip) {
-            try {
-              zip.putNextEntry(new ZipEntry(names.get(n)));
-              zip.write(pdf);
-              zip.closeEntry();
-            } catch (IOException e) {
-              throw new java.io.UncheckedIOException(e);
-            }
-          }
-          job.done.incrementAndGet();
-        }));
-      }
-      CompletableFuture.allOf(parts.toArray(CompletableFuture[]::new)).join();
-    }
+  Path storage() {
+    return props.storageDir().isBlank()
+        ? Path.of(System.getProperty("java.io.tmpdir"), "karthik-docs-generation")
+        : Path.of(props.storageDir());
   }
 
   /** The record's page HTML in a complete document, with its fonts and pictures put back inline. */
@@ -313,15 +280,16 @@ public class GenerationService {
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
   }
 
-  /** ZIP entry names: safe, ending in .pdf, unique (case-insensitive). */
+  /** File names: safe, ending in .pdf, unique (case-insensitive). */
   static List<String> entryNames(List<RecordInput> records) {
     Set<String> taken = new HashSet<>();
+    taken.add(INPUT);
     List<String> names = new ArrayList<>(records.size());
     for (int i = 0; i < records.size(); i++) {
       String raw = records.get(i).fileName() == null ? "" : records.get(i).fileName().strip().replaceFirst("(?i)\\.pdf$", "");
       String base = safeFileName(raw, "Document " + (i + 1));
       String name = base;
-      for (int n = 2; !taken.add(name.toLowerCase(Locale.ROOT)); n++) name = base + " (" + n + ")";
+      for (int n = 2; !taken.add(name.toLowerCase(Locale.ROOT) + ".pdf"); n++) name = base + " (" + n + ")";
       names.add(name + ".pdf");
     }
     return names;
@@ -335,37 +303,22 @@ public class GenerationService {
     return s.isEmpty() ? fallback : s;
   }
 
-  private Path workDir() throws IOException {
-    Path dir = props.workDir().isBlank() ? Path.of(System.getProperty("java.io.tmpdir"), "karthik-docs-generation") : Path.of(props.workDir());
-    return Files.createDirectories(dir);
+  private static String truncate(String s, int max) {
+    return s == null ? "" : s.length() <= max ? s : s.substring(0, max);
   }
 
-  private static void deleteQuietly(Path p) {
-    if (p == null) return;
-    try {
-      Files.deleteIfExists(p);
+  static void deleteTree(Path dir) {
+    if (dir == null || !Files.exists(dir)) return;
+    try (Stream<Path> walk = Files.walk(dir)) {
+      walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+        try {
+          Files.deleteIfExists(p);
+        } catch (IOException ignored) {
+          // left for the next cleanup
+        }
+      });
     } catch (IOException ignored) {
-      // removed by the next cleanup or a restart
+      // left for the next cleanup
     }
-  }
-
-  // ── housekeeping ──────────────────────────────────────────────────
-
-  /** Finished runs are kept for keepResultsFor, then forgotten and their files deleted. */
-  @Scheduled(fixedDelayString = "PT1M", initialDelayString = "PT1M")
-  public void removeExpired() {
-    Instant cutoff = clock.instant().minus(props.keepResultsFor());
-    jobs.values().removeIf(j -> {
-      boolean expired = j.finished() && j.finishedAt != null && j.finishedAt.isBefore(cutoff);
-      if (expired) deleteQuietly(j.file);
-      return expired;
-    });
-  }
-
-  @PreDestroy
-  void shutdown() {
-    runs.shutdownNow();
-    renders.shutdownNow();
-    jobs.values().forEach(j -> deleteQuietly(j.file));
   }
 }

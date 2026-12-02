@@ -17,9 +17,9 @@ public final class GenerationDtos {
   private GenerationDtos() {}
 
   /**
-   * One run: the documents the editor laid out, ready to print.
+   * A job: the documents the editor laid out, ready to print.
    *
-   * @param name    the download's name, without extension ("Invoice (30 documents)")
+   * @param name    the job's name, without extension ("Invoice (30 documents)")
    * @param width   page width in CSS px (96 per inch)
    * @param height  page height in CSS px
    * @param head    styles shared by every document (fonts inlined as kd-asset:N)
@@ -36,10 +36,16 @@ public final class GenerationDtos {
 
   public record RecordInput(@NotBlank @Size(max = 200) String fileName, @NotNull String body) {}
 
+  /** One PDF of a finished job; download it at …/files/{index}. */
+  public record GeneratedFile(int index, String name, long size) {}
+
   /**
-   * A run's progress. {@code status}: QUEUED, RUNNING, DONE or FAILED; when DONE,
-   * GET …/file downloads a ZIP of the PDFs (or the one PDF).
+   * A job. {@code status}: QUEUED (waiting for the worker), RUNNING ({@code done} of {@code total}),
+   * DONE (files ready until {@code expiresAt}), FAILED ({@code error}) or EXPIRED (files deleted).
    */
-  public record GenerationResponse(UUID id, UUID documentId, String status, int total, int done, String fileName,
-      String error, Instant createdAt, Instant finishedAt) {}
+  public record GenerationResponse(UUID id, UUID workspaceId, UUID documentId, String documentName, String name,
+      String status, int total, int done, List<GeneratedFile> files, long sizeBytes, String error,
+      Instant createdAt, Instant startedAt, Instant finishedAt, Instant expiresAt) {}
+
+  public record GenerationPage(List<GenerationResponse> items, int page, int size, long total) {}
 }

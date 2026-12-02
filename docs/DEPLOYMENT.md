@@ -71,6 +71,7 @@ The `prod` profile takes everything from environment variables and **has no defa
 | `APP_GENERATION_RENDERER_URL` | no | The PDF renderer. Compose sets `http://renderer:3100`. |
 | `RENDERER_CONCURRENCY` | no | (Compose) PDFs rendered at once, default 2. Each needs about 150–250 MB in the renderer. |
 | `RENDERER_MEMORY` | no | (Compose) the renderer's memory limit, default `1g` |
+| `GENERATION_KEEP_FOR` | no | (Compose) how long generated PDFs are kept, default `30d` |
 | `RENDERER_CONCURRENCY` | no | PDFs made at once (default 2). Each needs roughly 100–200 MB in the renderer. |
 | `RENDERER_MEMORY` | no | The renderer container's memory limit (default `1g`) |
 | `APP_STATIC_DIR` | set by the image | Where the built editor is (`file:/app/public/`) |
@@ -185,27 +186,34 @@ Before opening sign-up to the public (not built yet):
 - [ ] Rotate `APP_JWT_SECRET` and the database password if they were ever shared.
 - [ ] Pictures are stored inside documents (20 MB per document). Watch database size; moving pictures to object storage is planned.
 
-## 8. The PDF renderer (generating files from data)
+## 8. Generation jobs and the PDF renderer
 
-**What it does:** "Generate from data" with **Separate PDF files** works like this:
-1. The browser lays every row's document out, with the same layout as the preview.
-2. It sends the pages to `POST /api/v1/documents/{id}/generations`, with fonts and pictures inlined once.
-3. The app sends each document to the `renderer` and gets a PDF back.
-4. The person downloads one ZIP.
+**What it does:** "Generate from data" with **Separate PDF files** is a background job:
+1. The browser lays every row's document out (the same layout as the preview), then sends the pages to `POST /api/v1/documents/{id}/generations`, gzip-compressed, with fonts and pictures once. Each page carries only its own content, so a 45-page template × 30 rows is well under 1 MB compressed.
+2. The app stores the job (table `generation_jobs`, upload in `input.json.gz`) and answers at once. The person can close the tab.
+3. A scheduled worker in the app (every 3 s) takes the oldest queued job and sends each document to the `renderer`, which returns a PDF.
+4. The PDFs are kept in date folders, `/data/generation/<yyyy>/<mm>/<dd>/<job id>/`, on the `generated-files` volume.
+5. **Generated files** (top bar) lists the person's jobs by day, with progress. Each job offers its PDFs one by one or as a ZIP.
 
-**Runs:** the app keeps runs in memory and deletes the result file after downloading, or after 30 minutes. A restart drops runs in progress, and the person simply starts again.
+**Jobs:**
+- **Who sees them:** only the person who made a job can see it.
+- **How many:** at most 5 waiting or running per person, and 500 rows per job.
+- **Restarts:** a job interrupted by a restart is queued again (up to 3 times).
+- **Retention:** files are deleted after `GENERATION_KEEP_FOR` (default `30d`), and the job stays listed as expired.
+- **Backups:** the nightly backup covers the job list, not the PDFs. They can be made again from the document and the data.
 
 **Security:** the HTML comes from users, so for each PDF the renderer:
 - turns JavaScript off;
 - refuses every network request;
 - uses a fresh browser context.
 
-Never publish its port. The app also accepts only inline (`data:`) fonts and pictures.
+Never publish its port. The app also accepts only inline (`data:`) fonts and pictures, and caps a compressed upload at 200 MB once unpacked.
 
 **Sizing:**
 - **Image:** about 1.6 GB (Chromium, its libraries and fonts).
 - **Memory:** about 150–250 MB per PDF in flight (`RENDERER_CONCURRENCY`, default 2).
-- **Speed:** 30 one-page documents take about 20–30 s.
+- **Disk:** roughly the PDFs' size for 30 days (a 1-page invoice is about 40 KB; a 43-page document about 125 KB).
+- **Speed:** 30 one-page documents take about 15 s; 30 × 43 pages about 25 s.
 
 **Fonts:**
 - Calibri and Cambria are sent with the page, so they match exactly.
@@ -215,8 +223,9 @@ Never publish its port. The app also accepts only inline (`data:`) fonts and pic
 **Check it:**
 ```bash
 docker compose -p karthik-docs -f docker-compose.prod.yml logs --tail 20 renderer   # "PDF renderer listening on 3100"
+docker compose -p karthik-docs -f docker-compose.prod.yml logs app | grep "Generation job"
 ```
-If the renderer is down, the app still works, and a separate-files run reports "The PDF service isn't running".
+If the renderer is down, the app still works: jobs fail with "The PDF service isn't running", and the person can start them again.
 
 ## 9. Without Docker
 

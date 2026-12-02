@@ -3,25 +3,30 @@ package com.karthikdocs.generation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 import com.karthikdocs.support.TestPostgres;
 import com.sun.net.httpserver.HttpServer;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,39 +40,46 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
- * Generating PDFs from data: a run turns each record's pages into a PDF through
- * the renderer (a fake here, that answers "%PDF-" + the HTML it was given) and
- * returns them as one ZIP; only the person who started it can see it; the
- * documents' fonts and pictures are put back inline; bad input is refused.
+ * Generation jobs: a job is stored and queued; the scheduled worker renders each record's
+ * pages into a PDF through the renderer (a fake here, answering "%PDF-" + the HTML it got)
+ * into the job's date folder; the person downloads one PDF or a ZIP of all of them, later.
+ * Only they can see their jobs; bad input is refused; files expire.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
     "app.auth.rate-limit.login-per-ip=10000",
     "app.auth.rate-limit.register-per-ip=10000",
     "app.auth.jwt-secret=test-secret-0123456789-abcdefghijklmnopqrstuvwxyz",
     "app.generation.max-records=20",
-    "app.generation.max-active-jobs-per-user=5"})
+    "app.generation.max-pending-per-user=3",
+    "app.generation.max-request-bytes=2000000",
+    "app.generation.poll-interval-ms=100"})
 class GenerationIntegrationTests {
 
   private static final String PASSWORD = "correct-horse-battery";
   private static final JsonMapper JSON = JsonMapper.builder().build();
+  private static final Path STORAGE = Path.of(System.getProperty("java.io.tmpdir"), "kd-gen-test-" + UUID.randomUUID());
 
-  /** The fake renderer: records every HTML it gets; "fail" in the HTML → 500. */
-  static final List<String> rendered = Collections.synchronizedList(new ArrayList<>());
-  static final AtomicInteger renderCalls = new AtomicInteger();
-  static volatile boolean rendererDown;
+  /** The fake renderer: "FAIL-ME" in the HTML → 500; SLOW-ME → waits a moment. */
   static final HttpServer fakeRenderer;
 
   static {
     try {
       fakeRenderer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+      fakeRenderer.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(4));
       fakeRenderer.createContext("/pdf", ex -> {
-        renderCalls.incrementAndGet();
         JsonNode body = JSON.readTree(ex.getRequestBody().readAllBytes());
         String html = body.get("html").asString();
-        rendered.add(html);
-        byte[] out = html.contains("FAIL-ME") ? "{\"error\":\"render failed\"}".getBytes(StandardCharsets.UTF_8)
+        if (html.contains("SLOW-ME")) {
+          try {
+            Thread.sleep(1500);
+          } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+          }
+        }
+        boolean fail = html.contains("FAIL-ME");
+        byte[] out = fail ? "{\"error\":\"render failed\"}".getBytes(StandardCharsets.UTF_8)
             : ("%PDF-fake " + body.get("width").asDouble() + "x" + body.get("height").asDouble() + " " + html).getBytes(StandardCharsets.UTF_8);
-        ex.sendResponseHeaders(html.contains("FAIL-ME") ? 500 : 200, out.length);
+        ex.sendResponseHeaders(fail ? 500 : 200, out.length);
         ex.getResponseBody().write(out);
         ex.close();
       });
@@ -80,12 +92,13 @@ class GenerationIntegrationTests {
   @DynamicPropertySource
   static void props(DynamicPropertyRegistry registry) {
     TestPostgres.register(registry);
-    registry.add("app.generation.renderer-url", () -> rendererDown
-        ? "http://127.0.0.1:1" : "http://127.0.0.1:" + fakeRenderer.getAddress().getPort());
+    registry.add("app.generation.renderer-url", () -> "http://127.0.0.1:" + fakeRenderer.getAddress().getPort());
+    registry.add("app.generation.storage-dir", STORAGE::toString);
   }
 
   @Autowired Environment env;
   @Autowired JdbcTemplate jdbc;
+  @Autowired GenerationWorker worker;
 
   private final HttpClient http = HttpClient.newHttpClient();
 
@@ -93,21 +106,28 @@ class GenerationIntegrationTests {
 
   record Res(int status, JsonNode body, String raw, HttpResponse<byte[]> response) {}
 
-  @BeforeEach
-  void reset() {
-    rendered.clear();
+  private Res call(String method, String path, String token, String json) throws Exception {
+    return send(method, path, token, json == null ? null : json.getBytes(StandardCharsets.UTF_8), false);
   }
 
-  private Res call(String method, String path, String token, String json) throws Exception {
+  private Res send(String method, String path, String token, byte[] body, boolean gzip) throws Exception {
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://localhost:" + env.getProperty("local.server.port") + path))
-        .method(method, json == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(json));
-    if (json != null) b.header("Content-Type", "application/json");
+        .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
+    if (body != null) b.header("Content-Type", "application/json");
+    if (gzip) b.header("Content-Encoding", "gzip");
     if (token != null) b.header("Authorization", "Bearer " + token);
     HttpResponse<byte[]> r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
     String raw = new String(r.body(), StandardCharsets.UTF_8);
     String type = r.headers().firstValue("Content-Type").orElse("");
-    JsonNode body = type.contains("json") && !raw.isBlank() ? JSON.readTree(raw) : null;
-    return new Res(r.statusCode(), body, raw, r);
+    return new Res(r.statusCode(), type.contains("json") && !raw.isBlank() ? JSON.readTree(raw) : null, raw, r);
+  }
+
+  private static byte[] gzip(String s) throws Exception {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (GZIPOutputStream z = new GZIPOutputStream(bytes)) {
+      z.write(s.getBytes(StandardCharsets.UTF_8));
+    }
+    return bytes.toByteArray();
   }
 
   private Account signUp() throws Exception {
@@ -130,7 +150,6 @@ class GenerationIntegrationTests {
   private static final String FONT = "data:font/woff2;base64,d09GMgABAAAAAA==";
   private static final String PICTURE = "data:image/png;base64,iVBORw0KGgo=";
 
-  /** A run request: one record per (fileName, body) pair. */
   private static String request(String name, List<String[]> records, List<String> assets) {
     ObjectNode req = JSON.createObjectNode();
     req.put("name", name);
@@ -144,15 +163,21 @@ class GenerationIntegrationTests {
     return JSON.writeValueAsString(req);
   }
 
+  private static List<String[]> one(String body) {
+    List<String[]> l = new ArrayList<>();
+    l.add(new String[] {"a", body});
+    return l;
+  }
+
   private JsonNode waitFor(Account a, String id) throws Exception {
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 300; i++) {
       Res r = call("GET", "/api/v1/generations/" + id, a.token(), null);
       assertThat(r.status()).as(r.raw).isEqualTo(200);
       String s = r.body().get("status").asString();
       if (s.equals("DONE") || s.equals("FAILED")) return r.body();
       Thread.sleep(50);
     }
-    throw new AssertionError("run didn't finish");
+    throw new AssertionError("job didn't finish");
   }
 
   private static Map<String, String> unzip(byte[] zip) throws Exception {
@@ -163,10 +188,10 @@ class GenerationIntegrationTests {
     return out;
   }
 
-  // ── a run ─────────────────────────────────────────────────────────
+  // ── a job ─────────────────────────────────────────────────────────
 
   @Test
-  void thirtyRecordsBecomeThirtyPdfsInOneZip() throws Exception {
+  void aJobRunsInTheBackgroundAndItsPdfsAreKeptInADateFolder() throws Exception {
     Account a = signUp();
     UUID doc = createDoc(a);
     List<String[]> records = new ArrayList<>();
@@ -177,28 +202,47 @@ class GenerationIntegrationTests {
     Res start = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
         request("Invoice (20 documents)", records, List.of(FONT, PICTURE)));
     assertThat(start.status()).as(start.raw).isEqualTo(202);
-    assertThat(start.response().headers().firstValue("Location")).hasValue("/api/v1/generations/" + start.body().get("id").asString());
-    assertThat(start.body().get("total").asInt()).isEqualTo(20);
+    String id = start.body().get("id").asString();
+    assertThat(start.body().get("status").asString()).isEqualTo("QUEUED");
+    assertThat(start.body().get("documentName").asString()).isEqualTo("Invoice");
 
-    JsonNode done = waitFor(a, start.body().get("id").asString());
-    assertThat(done.get("status").asString()).isEqualTo("DONE");
+    JsonNode done = waitFor(a, id);
+    assertThat(done.get("status").asString()).as(done.toString()).isEqualTo("DONE");
     assertThat(done.get("done").asInt()).isEqualTo(20);
-    assertThat(done.get("fileName").asString()).isEqualTo("Invoice (20 documents).zip");
+    assertThat(done.get("files")).hasSize(20);
+    assertThat(done.get("files").get(0).get("name").asString()).isEqualTo("Invoice 1001 - Client 1.pdf");
+    assertThat(done.get("files").get(19).get("name").asString()).isEqualTo("Invoice 1020 - Client 20.pdf");
+    assertThat(done.get("sizeBytes").asLong()).isPositive();
+    assertThat(Instant.parse(done.get("expiresAt").asString())).isAfter(Instant.now().plusSeconds(29L * 24 * 3600));
 
-    Res file = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/file", a.token(), null);
-    assertThat(file.status()).isEqualTo(200);
-    assertThat(file.response().headers().firstValue("Content-Type")).hasValue("application/zip");
-    assertThat(file.response().headers().firstValue("Content-Disposition").orElse(""))
-        .contains("attachment").contains("Invoice (20 documents).zip");
-    Map<String, String> pdfs = unzip(file.response().body());
-    assertThat(pdfs).hasSize(20).containsKey("Invoice 1001 - Client 1.pdf").containsKey("Invoice 1020 - Client 20.pdf");
-    String one = pdfs.get("Invoice 1007 - Client 7.pdf");
-    assertThat(one).startsWith("%PDF-fake 793.7x1122.5 <!doctype html>")
-        .contains("<title>Invoice 1007 - Client 7</title>")
-        .contains("Bill to Client 7")
-        .contains("src=\"" + PICTURE + "\"")                 // pictures and fonts put back inline
-        .contains("url(" + FONT + ")")
+    /* On disk: <storage>/yyyy/MM/dd/<id>/, PDFs only (the upload is deleted). */
+    Path dir = STORAGE.resolve(DateTimeFormatter.ofPattern("yyyy/MM/dd").withZone(ZoneOffset.UTC)
+        .format(Instant.parse(done.get("createdAt").asString()))).resolve(id);
+    try (var files = Files.list(dir)) {
+      assertThat(files.map(p -> p.getFileName().toString()).toList())
+          .hasSize(20).allMatch(n -> n.endsWith(".pdf")).contains("Invoice 1007 - Client 7.pdf");
+    }
+
+    Res zip = call("GET", "/api/v1/generations/" + id + "/file", a.token(), null);
+    assertThat(zip.status()).isEqualTo(200);
+    assertThat(zip.response().headers().firstValue("Content-Type")).hasValue("application/zip");
+    assertThat(zip.response().headers().firstValue("Content-Disposition").orElse("")).contains("Invoice (20 documents).zip");
+    Map<String, String> pdfs = unzip(zip.response().body());
+    assertThat(pdfs).hasSize(20);
+    assertThat(pdfs.get("Invoice 1007 - Client 7.pdf"))
+        .startsWith("%PDF-fake 793.7x1122.5 <!doctype html>")
+        .contains("<title>Invoice 1007 - Client 7</title>", "Bill to Client 7", "src=\"" + PICTURE + "\"", "url(" + FONT + ")")
         .doesNotContain("kd-asset:");
+
+    Res one = call("GET", "/api/v1/generations/" + id + "/files/6", a.token(), null);
+    assertThat(one.status()).isEqualTo(200);
+    assertThat(one.response().headers().firstValue("Content-Type")).hasValue("application/pdf");
+    assertThat(one.raw).contains("Bill to Client 7");
+    assertThat(call("GET", "/api/v1/generations/" + id + "/files/20", a.token(), null).status()).isEqualTo(404);
+
+    Res list = call("GET", "/api/v1/generations?workspaceId=" + a.workspaceId(), a.token(), null);
+    assertThat(list.status()).isEqualTo(200);
+    assertThat(list.body().get("items").get(0).get("id").asString()).isEqualTo(id);
 
     Integer audited = jdbc.queryForObject(
         "select count(*) from audit_logs where action = 'document.generated' and resource_id = ? and (details->>'documents')::int = 20",
@@ -207,65 +251,81 @@ class GenerationIntegrationTests {
   }
 
   @Test
-  void oneRecordGivesOnePdfAndUnsafeNamesAreCleaned() throws Exception {
+  void aCompressedUploadIsAccepted_andOneThatInflatesPastTheLimitIsNot() throws Exception {
     Account a = signUp();
     UUID doc = createDoc(a);
-    Res start = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
-        request("Invoice", List.<String[]>of(new String[] {"../../etc/pass:wd \"x\".pdf", "<p>Hi</p>"}), List.of(FONT)));
-    JsonNode done = waitFor(a, start.body().get("id").asString());
-    assertThat(done.get("fileName").asString()).isEqualTo("etc pass wd x.pdf");
-    Res file = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/file", a.token(), null);
-    assertThat(file.response().headers().firstValue("Content-Type")).hasValue("application/pdf");
-    assertThat(file.raw).startsWith("%PDF-fake").contains("<p>Hi</p>");
+    String path = "/api/v1/documents/" + doc + "/generations";
+    Res ok = send("POST", path, a.token(), gzip(request("Zipped", one("<p>compressed</p>"), List.of(FONT))), true);
+    assertThat(ok.status()).as(ok.raw).isEqualTo(202);
+    assertThat(waitFor(a, ok.body().get("id").asString()).get("status").asString()).isEqualTo("DONE");
+
+    String huge = "x".repeat(3_500_000);                                   // inflates past max-request-bytes (2 MB)
+    Res bomb = send("POST", path, a.token(), gzip(request("Bomb", one("<p>" + huge + "</p>"), List.of(FONT))), true);
+    assertThat(bomb.status()).as(bomb.raw).isEqualTo(413);
+    assertThat(bomb.body().get("code").asString()).isEqualTo("generation_too_large");
   }
 
   @Test
-  void duplicateFileNamesAreNumbered() {
+  void fileNamesAreMadeSafeAndUnique() {
     List<String> names = GenerationService.entryNames(List.of(
         new GenerationDtos.RecordInput("Acme", ""), new GenerationDtos.RecordInput("acme.pdf", ""),
-        new GenerationDtos.RecordInput("  ", ""), new GenerationDtos.RecordInput("Acme", "")));
-    assertThat(names).containsExactly("Acme.pdf", "acme (2).pdf", "Document 3.pdf", "Acme (3).pdf");
+        new GenerationDtos.RecordInput("  ", ""), new GenerationDtos.RecordInput("../../etc/pass:wd \"x\".pdf", ""),
+        new GenerationDtos.RecordInput("input.json.gz", "")));
+    assertThat(names).containsExactly("Acme.pdf", "acme (2).pdf", "Document 3.pdf", "etc pass wd x.pdf", "input.json.gz.pdf");
   }
 
   // ── who can see it ────────────────────────────────────────────────
 
   @Test
-  void otherPeopleCanNeitherStartRunsOnTheDocumentNorSeeRuns() throws Exception {
+  void onlyTheirMakerSeesJobs() throws Exception {
     Account owner = signUp();
     Account stranger = signUp();
     UUID doc = createDoc(owner);
-    String body = request("X", List.<String[]>of(new String[] {"a", "<p>a</p>"}), List.of(FONT));
+    String body = request("X", one("<p>a</p>"), List.of(FONT));
     assertThat(call("POST", "/api/v1/documents/" + doc + "/generations", stranger.token(), body).status()).isEqualTo(404);
     assertThat(call("POST", "/api/v1/documents/" + doc + "/generations", null, body).status()).isEqualTo(401);
 
-    Res start = call("POST", "/api/v1/documents/" + doc + "/generations", owner.token(), body);
-    String id = start.body().get("id").asString();
+    String id = call("POST", "/api/v1/documents/" + doc + "/generations", owner.token(), body).body().get("id").asString();
     waitFor(owner, id);
     assertThat(call("GET", "/api/v1/generations/" + id, stranger.token(), null).status()).isEqualTo(404);
     assertThat(call("GET", "/api/v1/generations/" + id + "/file", stranger.token(), null).status()).isEqualTo(404);
+    assertThat(call("GET", "/api/v1/generations/" + id + "/files/0", stranger.token(), null).status()).isEqualTo(404);
     assertThat(call("DELETE", "/api/v1/generations/" + id, stranger.token(), null).status()).isEqualTo(404);
+    assertThat(call("GET", "/api/v1/generations?workspaceId=" + owner.workspaceId(), stranger.token(), null).status()).isEqualTo(404);
 
-    /* A workspace viewer may generate: it reads the document, it doesn't change it. */
+    /* A viewer of the workspace may generate (it reads the document), and sees only their own jobs. */
     Account viewer = signUp();
     jdbc.update("insert into organization_members (organization_id, user_id, role) values (?, ?, 'ORG_MEMBER')", owner.orgId(), viewer.userId());
     jdbc.update("insert into workspace_members (workspace_id, organization_id, user_id, role) values (?, ?, ?, 'VIEWER')",
         owner.workspaceId(), owner.orgId(), viewer.userId());
     assertThat(call("POST", "/api/v1/documents/" + doc + "/generations", viewer.token(), body).status()).isEqualTo(202);
-
-    /* Deleting a run removes it. */
-    assertThat(call("DELETE", "/api/v1/generations/" + id, owner.token(), null).status()).isEqualTo(204);
-    assertThat(call("GET", "/api/v1/generations/" + id, owner.token(), null).status()).isEqualTo(404);
+    JsonNode theirs = call("GET", "/api/v1/generations?workspaceId=" + owner.workspaceId(), viewer.token(), null).body();
+    assertThat(theirs.get("total").asInt()).isEqualTo(1);
+    assertThat(theirs.get("items").get(0).get("id").asString()).isNotEqualTo(id);
   }
 
-  // ── bad input, failures ───────────────────────────────────────────
+  @Test
+  void deletingAJobRemovesItAndItsFolder() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    String id = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
+        request("X", one("<p>a</p>"), List.of(FONT))).body().get("id").asString();
+    waitFor(a, id);
+    Path dir = STORAGE.resolve(jdbc.queryForObject("select storage_dir from generation_jobs where id = ?::uuid", String.class, id));
+    assertThat(dir).isDirectory();
+    assertThat(call("DELETE", "/api/v1/generations/" + id, a.token(), null).status()).isEqualTo(204);
+    assertThat(call("GET", "/api/v1/generations/" + id, a.token(), null).status()).isEqualTo(404);
+    assertThat(dir).doesNotExist();
+  }
+
+  // ── limits, failures, restarts, expiry ────────────────────────────
 
   @Test
   void badRequestsAreRefused() throws Exception {
     Account a = signUp();
     UUID doc = createDoc(a);
     String path = "/api/v1/documents/" + doc + "/generations";
-    Res none = call("POST", path, a.token(), request("X", List.of(), List.of(FONT)));
-    assertThat(none.status()).isEqualTo(400);
+    assertThat(call("POST", path, a.token(), request("X", List.of(), List.of(FONT))).status()).isEqualTo(400);
 
     List<String[]> many = new ArrayList<>();
     for (int i = 0; i < 21; i++) many.add(new String[] {"d" + i, "<p></p>"});
@@ -273,31 +333,68 @@ class GenerationIntegrationTests {
     assertThat(tooMany.status()).isEqualTo(400);
     assertThat(tooMany.body().get("code").asString()).isEqualTo("too_many_records");
 
-    /* Assets must be inline data: nothing for the renderer to fetch. */
     for (String asset : List.of("http://169.254.169.254/latest/meta-data", "data:text/html,<script>x</script>",
         "data:image/png;base64,abc\" onerror=\"x", "javascript:alert(1)")) {
-      Res r = call("POST", path, a.token(), request("X", List.<String[]>of(new String[] {"a", "<p>a</p>"}), List.of(asset)));
+      Res r = call("POST", path, a.token(), request("X", one("<p>a</p>"), List.of(asset)));
       assertThat(r.status()).as(asset).isEqualTo(400);
       assertThat(r.body().get("code").asString()).isEqualTo("invalid_asset");
     }
-    Res missing = call("POST", path, a.token(), request("X", List.<String[]>of(new String[] {"a", "<img src=\"kd-asset:5\">"}), List.of(FONT)));
-    assertThat(missing.status()).isEqualTo(400);
-
-    Res notReady = call("GET", "/api/v1/generations/" + UUID.randomUUID() + "/file", a.token(), null);
-    assertThat(notReady.status()).isEqualTo(404);
+    assertThat(call("POST", path, a.token(), request("X", one("<img src=\"kd-asset:5\">"), List.of(FONT))).status()).isEqualTo(400);
+    assertThat(jdbc.queryForObject("select count(*) from generation_jobs where created_by = ?", Integer.class, a.userId())).isZero();
   }
 
   @Test
-  void aFailedPdfFailsTheRunWithAReason() throws Exception {
+  void aFailedPdfFailsTheJobWithAReason() throws Exception {
     Account a = signUp();
     UUID doc = createDoc(a);
-    Res start = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
-        request("X", List.of(new String[] {"ok", "<p>ok</p>"}, new String[] {"bad", "<p>FAIL-ME</p>"}), List.of(FONT)));
-    JsonNode done = waitFor(a, start.body().get("id").asString());
+    List<String[]> records = List.of(new String[] {"ok", "<p>ok</p>"}, new String[] {"bad", "<p>FAIL-ME</p>"});
+    String id = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(), request("X", records, List.of(FONT)))
+        .body().get("id").asString();
+    JsonNode done = waitFor(a, id);
     assertThat(done.get("status").asString()).isEqualTo("FAILED");
     assertThat(done.get("error").asString()).contains("couldn't make a PDF");
-    Res file = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/file", a.token(), null);
-    assertThat(file.status()).isEqualTo(409);
+    assertThat(call("GET", "/api/v1/generations/" + id + "/file", a.token(), null).status()).isEqualTo(409);
+  }
+
+  @Test
+  void onePersonCanHaveOnlyAFewJobsWaiting() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    String path = "/api/v1/documents/" + doc + "/generations";
+    String slow = request("Slow", one("<p>SLOW-ME</p>"), List.of(FONT));
+    for (int i = 0; i < 3; i++) assertThat(call("POST", path, a.token(), slow).status()).isEqualTo(202);
+    Res fourth = call("POST", path, a.token(), slow);
+    assertThat(fourth.status()).isEqualTo(429);
+    assertThat(fourth.body().get("code").asString()).isEqualTo("generation_busy");
+    assertThat(fourth.response().headers().firstValue("Retry-After")).isPresent();
+  }
+
+  @Test
+  void jobsARestartInterruptedAreQueuedAgain_andFilesExpire() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    String id = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
+        request("X", one("<p>a</p>"), List.of(FONT))).body().get("id").asString();
+    waitFor(a, id);
+
+    /* Interrupted too often → failed. (Interrupted once → back in the queue: the same statement, attempts below the max.) */
+    jdbc.update("update generation_jobs set status = 'RUNNING', attempts = 3 where id = ?::uuid", id);
+    worker.recover();
+    JsonNode failed = call("GET", "/api/v1/generations/" + id, a.token(), null).body();
+    assertThat(failed.get("status").asString()).isEqualTo("FAILED");
+    assertThat(failed.get("error").asString()).contains("interrupted");
+
+    /* Past its keep time: files deleted, the job stays listed as expired. */
+    String id2 = call("POST", "/api/v1/documents/" + doc + "/generations", a.token(),
+        request("Y", one("<p>b</p>"), List.of(FONT))).body().get("id").asString();
+    waitFor(a, id2);
+    Path dir = STORAGE.resolve(jdbc.queryForObject("select storage_dir from generation_jobs where id = ?::uuid", String.class, id2));
+    jdbc.update("update generation_jobs set expires_at = ? where id = ?::uuid", Timestamp.from(Instant.now().minusSeconds(60)), id2);
+    worker.expire();
+    assertThat(call("GET", "/api/v1/generations/" + id2, a.token(), null).body().get("status").asString()).isEqualTo("EXPIRED");
+    assertThat(dir).doesNotExist();
+    Res gone = call("GET", "/api/v1/generations/" + id2 + "/file", a.token(), null);
+    assertThat(gone.status()).isEqualTo(410);
   }
 
   @Test

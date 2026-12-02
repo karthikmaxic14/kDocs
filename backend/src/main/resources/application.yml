@@ -2,6 +2,10 @@ server:
   port: ${SERVER_PORT:8080}
   # Finish in-flight requests (a save!) before stopping.
   shutdown: graceful
+  tomcat:
+    # Read a large upload to the end even when it's refused early (an expired sign-in),
+    # so the browser gets the answer instead of a dropped connection.
+    max-swallow-size: 256MB
 
 spring:
   application:
@@ -75,6 +79,10 @@ app:
   generation:
     # The internal PDF renderer (renderer/). Docker Compose sets http://renderer:3100.
     renderer-url: ${APP_GENERATION_RENDERER_URL:http://localhost:3100}
+    # Where jobs keep their uploads and PDFs, in date folders (yyyy/mm/dd/<job id>). Empty: the temp directory.
+    storage-dir: ${APP_GENERATION_STORAGE_DIR:}
     # PDFs rendered at once; match the renderer's CONCURRENCY.
     concurrency: ${APP_GENERATION_CONCURRENCY:2}
     max-records: 500
+    # A finished job's files are deleted after this; the job stays listed as expired.
+    keep-results-for: ${APP_GENERATION_KEEP_FOR:30d}
