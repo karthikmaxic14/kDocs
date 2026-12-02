@@ -1,0 +1,290 @@
+# Karthik Docs — Handover for an AI assistant
+
+**State as of 28 November 2026.** This replaces the older handoff in `README.md` (July 2026, v0.3.0). Several of the README's statements are now out of date; where the two disagree, trust this file. In particular:
+
+- Headers and footers are built.
+- Import uses a custom reader, not mammoth.
+- The component now imports one local module.
+
+---
+
+## 0. How to work on this project (read first)
+
+You are continuing development of a browser-based Word-style editor. The person you're helping will paste code or files to you on request.
+
+- **Ask for the exact section you need.** The main file is ~6,300 lines. Name the function you need (see §4) and ask for it. Don't ask for the whole file.
+- **Reply with targeted patches, not rewrites.** For each change, give "find this exact block → replace with this", with enough context lines to be unique. Never re-emit the whole file.
+- **Keep LF line endings.** A past rewrite introduced CRLF and had to be reverted. Keep 2-space indentation and the existing comment style: a short "why" comment above non-obvious code.
+- **Verify every change against Word.** The goal of the project is fidelity with Microsoft Word. For layout, import or export changes, ask the user to:
+  - run `npm run verify` (expected: all PASS);
+  - open the exported `.docx` in Word and compare.
+- **Don't "tidy" OOXML element order.** Word rejects files whose XML children are out of schema order (§6).
+
+---
+
+## 1. What it is
+
+A React editor that opens `.docx`, edits on real paginated pages, and exports a real `.docx` that Word opens cleanly. It runs entirely in the browser: no server and no conversion service.
+
+- **Stack:** React 18 and Vite 5.
+- **Libraries:**
+  - `fflate` (unzip on import);
+  - `lucide-react` (icons);
+  - `mammoth` (fallback only, when the custom reader throws);
+  - `@fontsource/carlito` and `@fontsource/caladea`: open metric clones of Calibri and Cambria.
+- **Editing engine:** one `contentEditable` element plus `document.execCommand`. This is deliberately zero-dependency; see the README §8 for the substrate trade-off.
+- **Product name in the UI:** "Karthik Docs".
+
+### Run
+
+```bash
+npm install
+npm run dev        # http://localhost:5173
+npm run build      # must succeed with no errors
+npm run verify     # regenerates the writer extract + runs all Node checks (jsdom)
+```
+
+Development has been done on Windows 11 with Node 21 and Microsoft Word installed. Word is used to check fidelity.
+
+---
+
+## 2. File map
+
+| Path | What |
+|---|---|
+| `src/WordDocumentEditor.jsx` | **Everything** except equations: writer, reader, CSS, editor component (~6,300 lines) |
+| `src/eqmath.js` | Equation engine: LaTeX subset → MathML (screen) / OMML (Word), and OMML → LaTeX (import). Pure functions. |
+| `src/main.jsx` | Mounts the component. Defines "Aptos Fallback" font faces (Calibri/Carlito scaled to Aptos widths). Shims `window.storage` → localStorage. |
+| `verify/extract-writer.cjs` | Slices PART 1–2 out of the JSX (and inlines `eqmath.js`) into `verify/_writer.gen.js` so Node can test it |
+| `verify/verify-import.cjs` | Main test suite: **94 checks**, all passing. Covers the import fidelity, round-trip, header/footer, table, TOC-adjacent, picture, equation and SUM cases listed in §5. |
+| `verify/verify-headerfooter.cjs` | 15 header/footer export checks, all passing |
+| `verify/verify-export.cjs`, `verify-pagebreaks.cjs` | Produce sample `.docx` files (no PASS/FAIL output) |
+| `README.md` | Older handoff: background, pagination rationale, strategic notes |
+| `docs/00-original-brainstorm.docx` | Original product brainstorm |
+
+### Sections inside `WordDocumentEditor.jsx`
+
+Search for the banner comments:
+
+| Banner | Contents |
+|---|---|
+| `PART 1 — DOCX WRITER` | ZIP writer, `buildDocx`, `blockXml`, `inlineXml`, `tableXml`, `tocXml`, `headerFooterXml`, `stylesXml`, numbering, table grid and SUM helpers |
+| `PART 1B — DOCX READER` | `readDocx`, `bodyToHtml`, `readPPr`/`readRPr`, styles and theme resolution, `tableToNode`, drawings and shapes, fields, headers/footers, sections, page borders |
+| `PART 2 — OTHER FORMATS` | Markdown and HTML conversion, `download` |
+| `PART 3 — LOOK` | The whole `CSS` template string, plus module-scope UI pieces: `T` button, `Swatches` colour picker, `SymbolPicker`, `Drop` menu, palettes |
+| `PART 4 — THE EDITOR` | `export default function WordDocumentEditor()`: state, layout, commands, toolbar JSX |
+
+---
+
+## 3. Architecture
+
+### 3.1 Pagination: one editable layer over page sheets
+
+- A single `.kwx-doc` `contentEditable` floats over N absolutely positioned `.kwx-page` sheets inside `.kwx-pages`. Splitting it per page would break the caret, the selection and undo.
+- `layout()` walks the top-level blocks; list items count as individual units. When a block would cross a page bottom, it gets a `margin-top` that pushes it to the next sheet.
+- Word rules that are reproduced:
+  - **Space before/after collapse to the larger of the two.** This is exactly CSS margin collapsing, so `place()` sets a margin, measures, then corrects once.
+  - **Space-before is dropped at the top of a page,** including after a hard break.
+  - **Keep-with-next** (`data-kn`) moves a heading together with the first lines of the next paragraph.
+  - **2 px of slack** at the page bottom, because Word rounds line heights.
+- The original margins live in `data-mt`, and `layout()` resets to them before each pass.
+- **Line height:** CSS `line-height` is a multiple of font size, but Word's "single" spacing depends on the font. `LINE_METRIC` holds factors measured in Word: Calibri/Aptos 1.221, Cambria 1.173, Arial/Times 1.149, and others. A paragraph's line height comes from its dominant run's font (`dominantRun`).
+- **Known limit:** one block taller than a page (a huge table or picture) is pushed whole, not split across pages.
+- `measure()` is the per-edit pass. In order, it:
+  1. ensures there is a paragraph after each table and wraps loose pictures;
+  2. renumbers list markers;
+  3. positions top-and-bottom pictures;
+  4. **recomputes table SUM fields** (`computeTableSums`);
+  5. lays out tab stops (`layoutTabs`);
+  6. runs `layout()`;
+  7. rebuilds any **table of contents**;
+  8. updates word and page stats.
+
+### 3.2 Import: custom OOXML reader (`readDocx`)
+
+`readDocx(arrayBuffer)` returns `{ html, section, hf, ... }`. It resolves:
+
+- **Styles:** style chains, doc defaults, theme fonts and colours, and table-style paragraph properties. The default paragraph style applies when a paragraph names none.
+- **Lists:** numbering becomes real `ul`/`ol` elements, with Word's marker text drawn by `li[data-mk]::before`.
+- **Paragraph formatting:** tabs, borders and spacing.
+- **Fields:** PAGE, NUMPAGES, DATE and FILENAME become live chips; `=SUM(...)` becomes a live sum. Other fields keep Word's cached text.
+- **Pictures and shapes:** inline pictures; anchored and floating pictures (`placeAnchored`); `wps` shapes from `mc:AlternateContent`.
+- **Tables:** grid widths into a `colgroup`, `gridSpan` as colspan, `vMerge` as rowspan, row heights, cell shading and vertical alignment, nested tables.
+- **Headers and footers:** default, first-page and even-page parts, with their own relationships and pictures.
+- **Section:** page size, margins, and the page border.
+- **Equations:** `oMath` and `oMathPara` become editable `.kwx-eq` elements via `ommlToTex`.
+
+If the reader throws, the app falls back to mammoth, which keeps semantics only. Bump `IMPORT_VERSION` when the reader's output changes meaningfully: drafts saved under an older version then show a "reopen the .docx" hint.
+
+### 3.3 Export: hand-written OOXML writer (`buildDocx`)
+
+`buildDocx(bodyElement, opts)` takes a DOM element and returns the `.docx` bytes (an uncompressed STORE zip with CRC32). It takes the cleaned editor DOM.
+
+- **`opts`:**
+  - page size, margins (`ml`, `mr`, `margin`);
+  - headers and footers: `header`, `footer`, `headerFirst`, `footerFirst`, `headerEven`, `footerEven`, `evenOdd`;
+  - `headerDist`, `footerDist`;
+  - `pageBorder`.
+- **Writes:**
+  - styles, numbering and section properties;
+  - header and footer parts, each with its own `_rels`, sharing `word/media`;
+  - `settings.xml` when odd/even headers are on;
+  - anchored pictures as `wp:anchor`;
+  - TOC as a real `TOC` field with cached entries;
+  - equations as OMML (namespace `m:`);
+  - SUM as a `=SUM(ABOVE)` field with a number format.
+
+### 3.4 Editor state worth knowing (inside the component)
+
+- **Toolbar routing:**
+  - `activeEd()` returns the open header/footer band if one is active, else the page.
+  - `afterEdit()` dispatches to `hfInput()` or `touched()`.
+  - `cmd(command, value, css)` is the general `execCommand` wrapper.
+  - `withSel(fn)` restores the saved selection first.
+- **Selection:**
+  - `savedRange` is refreshed by `refresh()` on `selectionchange`, only while the caret is inside a document.
+  - `refresh()` returns early while focus is inside `.kwx-picker` or `.kwx-dlg`. Without that, typing in a colour picker's hex box would unmount the Table bar.
+- **Draft autosave:**
+  - `scheduleSave()` writes JSON to `window.storage` under the key `kwx-doc-v1`.
+  - It holds the HTML, page setup, header/footer HTML for every slot, `evenOdd`, `pageBorder` and `iv` (the import version).
+
+---
+
+## 4. DOM contract: classes and data attributes
+
+Most features are encoded as markup in the editable DOM. The reader produces it, the editor edits it, and the writer consumes it. **Change all three together.**
+
+| Markup | Meaning |
+|---|---|
+| `p.kwx-w` | Paragraph imported from Word (exact geometry) |
+| `data-sp="before,after,line,rule"` | Paragraph spacing in twips, written back verbatim. `rule` is `auto`, `exact` or `atLeast`; `line` 240 = single. |
+| `data-mt` | Base `margin-top`, restored by `layout()` |
+| `data-kn` | Keep with next |
+| `data-tabs` / `data-dts` | Tab stops (`val:pos:leader;…`) / default tab width |
+| `data-bdr` | Paragraph border spec |
+| `li[data-mk]` | List marker text; `data-mkf` / `data-mkt` hold the template and format used to renumber |
+| `div.kwx-pb[data-pb]` | Hard page break (`contenteditable=false`, selectable) |
+| `.kwx-mk` | Paragraph-mark strut after a trailing `<br>` |
+| `img[data-anchor]` | Picture placement. `abs` = absolute; `1` = floating with text wrap; `tb` = top-and-bottom. Positioned with `data-ax`, `data-ar`, `data-y`, `data-dist`, `data-halign`, `data-dt`, `data-db`. |
+| `span.kwx-shape` | Word drawing shape |
+| `span.kwx-ph` | Picture placeholder (exported as a grey picture of the same size) |
+| `table.kwx-w`, `colgroup > col[style=width]` | Imported table and its column widths, in px. Export uses the colgroup when its column count matches the grid. |
+| `td[colspan]`, `td[rowspan]` | Merges; the writer emits `gridSpan` and `vMerge` |
+| `tr[data-trh]`, `tr[data-exact]` | Row height in twips / exact rule |
+| `table.kwx-no-border` | Borders hidden |
+| `tr[data-total]` | Total row created by the Σ menu |
+| `span.kwx-fld[data-fld]` | Live field: `PAGE`, `NUMPAGES`, `DATE`, `FILENAME` or `SUM`. For `SUM`, `data-dir` is ABOVE, LEFT, BELOW or RIGHT, and `data-fmt` is `prefix\|decimals\|comma\|pct`. |
+| `div.kwx-toc[data-levels]` | Table of contents. `data-key` caches the last build; entries are `p.kwx-toc-e.lN[data-i]`. |
+| `span.kwx-eq[data-tex][data-display]` | Equation: LaTeX source, inline (0) or display (1); contains rendered `<math>` |
+| `.kwx-hf` with `.z.l` / `.z.c` / `.z.r` | Header/footer tabbed line with left/centre/right zones |
+| `mark.kwx-hit` | Find highlights; stripped before save and export |
+
+---
+
+## 5. Feature inventory
+
+Every item below was verified in the running app (headless Edge driven by playwright-core) and, for export, by opening the result in Word.
+
+**Text and paragraphs**
+- **Text formatting:** font and size (any value), bold, italic, underline, strike, subscript and superscript.
+- **Colour:** Word-style colour picker for font colour, highlight, cell shading and page-border colour. It has theme colours with tints and shades, standard colours, recent colours, and More Colors (picker plus hex).
+- **Clearing and case:** clear formatting; change case (sentence, lower, UPPER, Title, tOGGLE; Shift+F3 cycles; undoable).
+- **Format Painter:** copies character and paragraph formatting. Double-click keeps it active; Esc stops.
+- **Paragraph:** alignment and indent. A spacing menu offers 1.0–3.0 and add/remove space before or after. The Paragraph dialog sets indents (left, right, first line, hanging) and spacing (before, after, single, 1.5, double, at least, exactly, multiple).
+- **Lists:** bulleted and numbered; quote; code block; horizontal rule; links; find and replace.
+- **Paragraph styles:** applying one resets the imported direct formatting, as Word does.
+
+**Pages**
+- **Page setup:** size and margins; the ruler drags the margins; zoom.
+- **Breaks:** Ctrl+Enter inserts a page break.
+- **Page border:** None, Box or Shadow; single, double, dotted, dashed or thick line; width; colour; apply to all pages, first only, or all but first; measure from the page edge or the text; distance. Round-trips with Word's `pgBorders`.
+- **Bleed:** content past the paper's left or right edge is clipped, as Word does (clip-path on `.kwx-doc`).
+- **Headers and footers:** left/centre/right line, tables, pictures, fields (page, total pages, date, filename), different first page, different odd and even, header and footer distance. Imported from and exported to Word.
+- **Table of contents:** live and clickable. Exported as a real Word TOC field; Word's own field update gives the same page numbers.
+
+**Pictures**
+- Insert, paste or drop; select with a frame; corner resize that keeps the aspect ratio.
+- Inline, left, centre, right, or wrap left/right; fit width; original size; replace; delete.
+- Placeholders. Works in headers and footers too.
+
+**Tables**
+- **Rows and columns:** insert above, below, left or right; delete rows, columns or the table.
+- **Merging:** merge a selected rectangle (the drag's start and end cells are its corners); split merged cells.
+- **Look:** cell shading; vertical alignment; header row (repeats); borders on or off.
+- **Columns:** distribute evenly; fit to page; drag a border to resize. The widths export exactly.
+- **Navigation:** Tab and Shift+Tab move between cells in grid order and select the cell's contents. Tab in the last cell adds a row.
+- **Σ Sum:** sum this column into a Total row; sum all number columns; or put `=SUM(ABOVE)` / `=SUM(LEFT)` in the current cell.
+  - Understands currency, thousands separators, decimals, `%` and `(negatives)`.
+  - Skips empty cells; a text cell ends the range.
+  - Live while editing.
+  - Exported with a number format (for example `=SUM(ABOVE) \# "$#,##0.00"`, or `=SUM(ABOVE)*100 \# "0.0%"`), so Word's own recalculation shows the same text.
+
+**Output**
+- **PDF preview** (Preview button, Ctrl+P, or Export → PDF): page-by-page read-only copies of the layout, including headers, footers and borders, with zoom. "Save as PDF" prints through a hidden iframe, giving vector, selectable text.
+- **Export formats:** `.docx`, HTML, Markdown, plain text.
+
+**Hidden for now, at the user's request: Symbol and Equation buttons**
+- The code is complete. Re-enable each with one line in the toolbar JSX:
+  - `<SymbolPicker open={pop} setOpen={setPop} onPick={(ch) => cmd("insertText", ch)} />`
+  - `<T title="Equation" onClick={() => openEquation()}><Radical size={15} /></T>`
+- **Symbol picker:** 8 categories plus recently used symbols.
+- **Equation dialog:** LaTeX source, live preview, built-in gallery, palette, inline or display; click an equation to edit it.
+- **Round trip:** 13 sample formulas convert LaTeX → OMML → LaTeX and back unchanged, and imports of Word-made equations work.
+- **Not finished:** the full end-to-end UI run (edit by click, export, reopen) was interrupted when the feature was paused.
+
+---
+
+## 6. Rules and pitfalls learned the hard way
+
+1. **OOXML child order is enforced.** `runProps()`, `paraProps()`, the `sectPr` builder (`pgSz`, `pgMar`, `pgBorders`, `cols`, `titlePg`, `docGrid`) and the `tblPr` / `tcPr` builders follow the schema order. Inserting an element in the wrong place produces a file Word calls corrupt.
+2. **Declare namespaces on every part.** The document and header/footer roots declare `w`, `r`, `wp`, `a`, `pic` and `m`. A new element prefix needs its namespace on each root.
+3. **Header and footer pictures need the part's own `_rels`.** Media must go in the shared `word/media` folder, and picture IDs must keep counting from the body.
+4. **Toolbar components must live at module scope** (`T`, `Swatches`, `Drop`, `SymbolPicker`). Defined inside the component, they remount on every keystroke and steal the caret.
+5. **Toolbar buttons use `onMouseDown={e => e.preventDefault()}`** so the document keeps its selection. Popovers that contain text inputs must restore the selection with `withSel` before acting.
+6. **Popovers are `position: fixed`,** placed from the button's rect, so panels and toolbars can't clip them.
+7. **Don't solve layout in a loop driven by a ResizeObserver.** Anything that changes height during `measure()` must be keyed or cached so it runs once. A past freeze came from re-solving anchored pictures every pass (now cached in `data-tbk`); the TOC uses `data-key`.
+8. **Picture sizes:**
+   - Exported sizes come from `picSize()`: attributes, then inline px, then the element. Off-screen clones report natural sizes otherwise.
+   - `cleanBody()` uses `offsetWidth`, not `naturalWidth`.
+9. **Word COM testing etiquette.** The user often has Word open. Test on copies of files only, and quit only a Word instance that your own script started.
+10. **Fonts:**
+    - Aptos isn't visible to browsers, so `main.jsx` scales Calibri/Carlito to Aptos widths.
+    - Line metrics come from `LINE_METRIC`, not from the font files: the files' ascent/descent figures disagree with Word for some faces, Aptos among them.
+
+---
+
+## 7. Testing
+
+- **Node (CI-able):** `npm run verify`.
+  - `verify-import.cjs`: 94 PASS.
+  - `verify-headerfooter.cjs`: 15 PASS.
+  - It builds documents through the extracted writer in jsdom and asserts on the XML and on re-import.
+- **Browser UI tests** used during development are **not in the repo.** They were throwaway playwright-core scripts driving installed Edge (`msedge.exe`) against `npm run dev`: they clicked toolbar buttons, read the DOM and took screenshots. Worth recreating under `verify/ui/` if UI regressions matter.
+- **Word fidelity checks:** PowerShell COM scripts opened exported files in Word and compared measured paragraph positions per page with the editor. Results:
+  - resume: worst error 1pt;
+  - case-study templates: 0 page mismatches, worst 2.5pt;
+  - an image document: one known 15pt text-wrap edge case.
+
+  They also read table, field, page-border and equation properties back from Word, and ran Word's own field update (F9) to confirm SUM and TOC results.
+
+---
+
+## 8. Known limits and good next steps
+
+**Limits**
+- A block taller than one page isn't split across pages.
+- Text-wrap layout around pictures has one known 15pt edge case.
+- Split only undoes merges; it can't split a plain cell into N cells.
+- Change case and Format Painter are only partly undoable. Change case is undoable when it works through `insertText`.
+- The TOC lists top-level headings only, not headings inside tables.
+- Art page borders (apples, stars and so on) import as a plain line.
+- Only one page border style applies to all sides.
+- A single section is modelled: per-section headers and orientation aren't.
+- `execCommand` is deprecated; see the README for the substrate plan.
+
+**Next steps the user has mentioned or that fit naturally**
+- Re-enable Symbol and Equation and finish their end-to-end check.
+- More table formulas: AVERAGE, COUNT, MIN, MAX, and cell references like `=B2*C2`.
+- Footnotes and comments.
+- Landscape and section breaks.
+- A committed UI test suite.

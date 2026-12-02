@@ -1,0 +1,12 @@
+node_modules/
+dist/
+verify/_writer.gen.js
+verify/*.docx
+verify/*.pdf
+
+# test outputs written to the project root by `npm run verify`
+/*.docx
+/import-*.html
+
+# Word's lock files for open documents
+~$*

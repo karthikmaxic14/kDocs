@@ -1,0 +1,27 @@
+{
+  "name": "karthik-docs",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Word-class document editor — React component with browser-side OOXML export",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "verify": "node verify/extract-writer.cjs && node verify/verify-export.cjs && node verify/verify-pagebreaks.cjs && node verify/verify-headerfooter.cjs && node verify/verify-import.cjs"
+  },
+  "dependencies": {
+    "@fontsource/caladea": "^5.2.8",
+    "@fontsource/carlito": "^5.2.8",
+    "fflate": "^0.8.3",
+    "lucide-react": "^0.383.0",
+    "mammoth": "^1.8.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "jsdom": "^24.1.0",
+    "vite": "^5.4.0"
+  }
+}

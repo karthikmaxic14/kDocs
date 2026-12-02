@@ -1,0 +1,4 @@
+# Keep LF line endings in the working copy (the sources must stay LF).
+* text=auto eol=lf
+*.docx binary
+*.b64 text eol=lf
