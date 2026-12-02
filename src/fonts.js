@@ -4,7 +4,7 @@
    browsers fall back past them. Carlito/Caladea are the metrically-identical
    open-source stand-ins (same glyph widths, so on-screen pagination still
    matches); bundling them here means the editor renders like Word on any
-   machine, standalone build only — Claude artifacts inline this differently. */
+   machine. */
 import '@fontsource/carlito/latin.css';
 import '@fontsource/caladea/latin.css';
 import carlito400 from '@fontsource/carlito/files/carlito-latin-400-normal.woff2?url';

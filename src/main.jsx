@@ -5,8 +5,8 @@ import App from './App.jsx';
 import "./fonts.js";
 
 /* The component owns its own chrome and fills its container.
-   window.storage (draft autosave) only exists inside Claude artifacts —
-   this shim keeps the standalone build working. */
+   window.storage (draft autosave) is provided by some hosts; this shim
+   keeps the standalone build working with localStorage. */
 if (typeof window !== 'undefined' && !window.storage) {
   window.storage = {
     get: async (k) => { const v = localStorage.getItem(k); if (v === null) throw new Error('not found'); return { key: k, value: v }; },

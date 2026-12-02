@@ -42,7 +42,7 @@ is a single self-contained file with no local imports.
 | Images (upload, paste, drag) | Working | export render |
 | Find & replace | Working | manual |
 | Outline nav, word count, page count | Working | manual |
-| Draft autosave / restore | Working | `window.storage`, shimmed to localStorage outside Claude |
+| Draft autosave / restore | Working | `window.storage`, shimmed to localStorage when the host has none |
 | **Headers & footers** | **NOT BUILT** | spec only — see §6 |
 
 ### The export is the durable asset
