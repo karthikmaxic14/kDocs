@@ -14,3 +14,4 @@ verify/*.pdf
 # deployment: real secrets and backup files stay on the server
 deploy/.env
 deploy/backups/
+"hs_err_pid*.log" 
