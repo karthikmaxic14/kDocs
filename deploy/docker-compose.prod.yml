@@ -41,6 +41,9 @@ services:
       # Keep true. false only for a plain-HTTP test deployment (no domain, no HTTPS):
       # browsers drop Secure cookies over http, which signs people out on every reload.
       APP_AUTH_COOKIE_SECURE: ${APP_AUTH_COOKIE_SECURE:-true}
+      # The API browser (/swagger-ui.html, /v3/api-docs). Off in production; true on a staging/test server.
+      SPRINGDOC_API_DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
+      SPRINGDOC_SWAGGER_UI_ENABLED: ${API_DOCS_ENABLED:-false}
       APP_GENERATION_RENDERER_URL: http://renderer:3100
       APP_GENERATION_CONCURRENCY: ${RENDERER_CONCURRENCY:-2}
       # Generation jobs' files, in date folders (yyyy/mm/dd/<job>); kept APP_GENERATION_KEEP_FOR (30 days).

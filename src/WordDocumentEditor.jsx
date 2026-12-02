@@ -2983,6 +2983,9 @@ a.kwx-btn{text-decoration:none}
 .kwx-tt{flex-wrap:wrap}
 .kwx-tt-sep{width:1px;height:18px;background:#c3d3f5;margin:0 4px}
 .kwx-tt-hint{margin-left:auto;font-size:11px;color:var(--ink-3);padding-right:4px}
+.kwx-tt-w{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-2)}
+.kwx-tt-w input{width:58px;height:24px;border:1px solid #c3d3f5;border-radius:6px;padding:0 6px;font:12px ui-sans-serif,system-ui,sans-serif;color:var(--ink);background:#fff}
+.kwx-tt-w input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
 .kwx-tb.warn:hover{background:#fdecea;border-color:#f3c2bc}
 
 /* status */
@@ -3697,6 +3700,8 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   const [lastShade, setLastShade] = useState("#DEEAF6");
   const [menu, setMenu] = useState(false);
   const [inTable, setInTable] = useState(false);
+  const [colW, setColW] = useState("");
+  const colWShown = useRef("");                 // what the box showed before typing          // the caret column's width, inches, as typed in the table bar
   const [find, setFind] = useState(null);
   const [hits, setHits] = useState({ n: 0, i: 0 });
 
@@ -4070,7 +4075,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   /* ── toolbar active state ────────────────────────────────────────── */
   const refresh = useCallback(() => {
     /* Typing in a colour picker or dialog moves focus out of the page — keep the toolbar state (and the table bar) as it was. */
-    if (document.activeElement?.closest?.(".kwx-picker, .kwx-dlg, .kwx-vars")) return;
+    if (document.activeElement?.closest?.(".kwx-picker, .kwx-dlg, .kwx-vars, .kwx-tt-w")) return;
     const q = (c) => { try { return document.queryCommandState(c); } catch { return false; } };
     const sel = window.getSelection();
     let node = sel && sel.anchorNode;
@@ -4083,6 +4088,19 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       if (b) block = b.tagName.toLowerCase();
     }
     setInTable(!!(inside && node.closest("table")));
+    /* The width of the caret's column, in inches, for the table bar's width box. */
+    const tcell = inside ? node.closest("td,th") : null;
+    if (tcell) {
+      const table = tcell.closest("table");
+      const g = tableGrid(table);
+      const p = g.pos.get(tcell);
+      const ws = colWidthsPx(table, g.cols);
+      const ed = editRef.current;
+      const zoomNow = (ed && ed.offsetWidth && ed.getBoundingClientRect().width / ed.offsetWidth) || 1;
+      const px = p && ws ? ws[p.c] : tcell.getBoundingClientRect().width / zoomNow / (p?.cs || 1);
+      colWShown.current = (px / 96).toFixed(2);
+      setColW(colWShown.current);
+    }
     /* Font and size of the text under the caret, Word-style. Only while the
        selection is in the page — typing into the size box must not reset it. */
     let fontPt = null, fontName = null;
@@ -4124,6 +4142,12 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     return d.innerHTML;
   }, []);
 
+  /* What a save writes, as of the latest render: a save runs a moment after the edit that
+     asked for it, by when a header/footer change (state set in that same edit) has rendered.
+     Reading the values the callback was created with would save the band as it was before. */
+  const draftState = useRef(null);
+  draftState.current = { name, pageSize, margin, ml, mr, hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml,
+    headerDist, footerDist, evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, customVars };
   const scheduleSave = useCallback(() => {
     clearTimeout(saveTimer.current);
     const save = async () => {
@@ -4134,11 +4158,13 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       const { docKey: key, onSaveState: report } = storeRef.current;
       /* The draft is built now (synchronously), so a save flushed while the
          editor is closing still reads the page before it goes away. */
+      const d = draftState.current;
       const draft = JSON.stringify({
-        name, pageSize, margin, ml, mr, iv: IMPORT_VERSION, html: cleanHtml(),
-        hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist,
-        evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, variables: customVars,
-        at: Date.now(),
+        name: d.name, pageSize: d.pageSize, margin: d.margin, ml: d.ml, mr: d.mr, iv: IMPORT_VERSION, html: cleanHtml(),
+        hfOn: d.hfOn, firstDiff: d.firstDiff, headerHtml: d.headerHtml, footerHtml: d.footerHtml,
+        headerFirstHtml: d.headerFirstHtml, footerFirstHtml: d.footerFirstHtml, headerDist: d.headerDist, footerDist: d.footerDist,
+        evenOdd: d.evenOdd, headerEvenHtml: d.headerEvenHtml, footerEvenHtml: d.footerEvenHtml, pageBorder: d.pageBorder,
+        variables: d.customVars, at: Date.now(),
       });
       report?.({ status: "saving", at: Date.now() });
       try {
@@ -5305,6 +5331,24 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     }
   };
 
+  /* Word's "Preferred width" for columns: the selected columns (or the caret's) get exactly
+     this many inches; the table grows or shrinks by the difference, as in Word. */
+  const setColumnWidth = (inches) => {
+    const w = parseFloat(inches);
+    if (!(w > 0)) return;
+    withSel(() => {
+      const t = tableSel();
+      if (!t) return;
+      const px = Math.min(22, Math.max(0.2, w)) * 96;
+      const cols = ensureCols(t.table, t.g);
+      for (let k = t.rect.c0; k <= t.rect.c1; k++) if (cols[k]) cols[k].style.width = `${px.toFixed(1)}px`;
+      t.table.style.width = `${cols.reduce((a, x) => a + parseFloat(x.style.width), 0).toFixed(1)}px`;
+      colWShown.current = (px / 96).toFixed(2);
+      setColW(colWShown.current);
+      afterEdit();
+    });
+  };
+
   const tableOp = (op, arg) => {
     const t = tableSel();
     if (!t) return;
@@ -5742,7 +5786,8 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
         {isActive ? (
           <>
             <div ref={hfActiveRef} className="kwx-hf-edit kwx-hfw" contentEditable suppressContentEditableWarning
-              onInput={hfInput} onKeyDown={hfKeys} onClick={onHfClick} />
+              onInput={hfInput} onKeyDown={hfKeys} onClick={onHfClick}
+              onMouseMove={onTableMouseMove} onMouseDown={onTableMouseDown} />
             <div className="kwx-hf-tools" style={zone === "header" ? { top: "100%" } : { bottom: "100%" }}
               onMouseDown={(e) => e.preventDefault()}>
               <button title="Page number" onClick={() => insertField("PAGE")}><Hash size={12} /></button>
@@ -7038,7 +7083,19 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
             { label: "Delete columns", run: () => tableOp("cols-") },
             { label: "Delete table", run: () => tableOp("kill") },
           ]}><Trash2 size={15} /></Drop>
-          <span className="kwx-tt-hint">Drag a column border to resize</span>
+          <span className="kwx-tt-sep" />
+          <label className="kwx-tt-w" title="Column width, in inches: the selected columns, or the one with the caret">
+            Width
+            <input type="number" inputMode="decimal" min="0.2" max="22" step="0.05" value={colW} aria-label="Column width (inches)"
+              onChange={(e) => setColW(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") { e.preventDefault(); setColumnWidth(colW); }
+                if (e.key === "Escape") { e.preventDefault(); withSel(() => refresh()); }
+              }}
+              onBlur={() => { if (colW !== colWShown.current) setColumnWidth(colW); }} />
+            <span aria-hidden="true">″</span>
+          </label>
+          <span className="kwx-tt-hint">Or drag a column border</span>
         </div>
       )}
 

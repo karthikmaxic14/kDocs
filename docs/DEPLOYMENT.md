@@ -67,6 +67,7 @@ The `prod` profile takes everything from environment variables and **has no defa
 | `APP_JWT_SECRET` | yes | Signs access tokens; at least 32 random bytes (`openssl rand -base64 48`). Changing it signs everyone out of their current access token; their refresh cookies get them a new one. |
 | `APP_CORS_ORIGINS` | no | Only if the editor is also served from another origin. Same-origin needs nothing. Never `*`. |
 | `APP_AUTH_COOKIE_SECURE` | no | Default `true`. Set `false` only for a plain-HTTP test deployment (see §1). |
+| `API_DOCS_ENABLED` | no | Default `false`. `true` on a staging or test server turns on the API browser: `/swagger-ui.html` (and the OpenAPI JSON at `/v3/api-docs`). Calls made from it still need a sign-in token. |
 | `DB_POOL_SIZE` | no | Database connections (default 10) |
 | `APP_GENERATION_RENDERER_URL` | no | The PDF renderer. Compose sets `http://renderer:3100`. |
 | `RENDERER_CONCURRENCY` | no | (Compose) PDFs rendered at once, default 2. Each needs about 150–250 MB in the renderer. |
@@ -175,7 +176,7 @@ Already in place:
   - refresh tokens in an HttpOnly, Secure, SameSite=Strict cookie, rotated on every use and stored only as hashes; reuse signs the session out;
   - rate limits on sign-in, sign-up and refresh.
 - **Tenants:** every query is scoped by the caller's membership, others' data answers "not found", and database constraints stop cross-tenant records.
-- **Production profile:** no API browser (Swagger off), no health details, no defaults for secrets.
+- **Production profile:** no API browser (Swagger off unless `API_DOCS_ENABLED=true`, for staging only), no health details, no defaults for secrets.
 - **The image:** runs as a non-root user.
 
 Before opening sign-up to the public (not built yet):
