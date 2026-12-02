@@ -34,6 +34,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
   ResponseEntity<Object> handleApi(ApiException ex, WebRequest request) {
     ProblemDetail body = ProblemDetail.forStatusAndDetail(ex.getStatus(), ex.getMessage());
     body.setProperty("code", ex.getCode());
+    ex.getProperties().forEach(body::setProperty);
     HttpHeaders headers = new HttpHeaders();
     if (ex.getRetryAfterSeconds() != null) {
       headers.set(HttpHeaders.RETRY_AFTER, String.valueOf(ex.getRetryAfterSeconds()));

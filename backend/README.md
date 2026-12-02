@@ -2,7 +2,7 @@
 
 The backend for Karthik Docs: Java 21, Spring Boot 4.2, PostgreSQL 18, Flyway, built with Maven. It's a modular monolith: each feature area gets its own package under `com.karthikdocs`.
 
-**Status:** Milestones 1–3 done: foundation, authentication, and organizations and workspaces. Documents come next.
+**Status:** Milestones 1–4 done: foundation, authentication, organizations and workspaces, and documents. Next is connecting the editor to the document API (Milestone 5).
 
 ## Run it
 
@@ -50,7 +50,15 @@ The integration tests boot the whole app against a real embedded PostgreSQL (no 
 - the database refusing cross-tenant memberships;
 - unique slugs.
 
-There are 27 tests in all.
+`DocumentIntegrationTests` covers:
+- the draft stored and returned unchanged;
+- revision-checked saves, including six simultaneous saves where exactly one wins;
+- size limits;
+- other tenants getting 404 on every document route;
+- viewers being read-only;
+- rename, duplicate, soft delete, versions and audit.
+
+There are 42 tests in all.
 
 ## Endpoints so far
 
@@ -75,7 +83,35 @@ There are 27 tests in all.
 | `PATCH /api/v1/workspaces/{id}` | `{ name }`: WORKSPACE_ADMIN |
 | `GET /api/v1/workspaces/{id}/members` | Workspace members (anyone with access) |
 
+| `POST /api/v1/workspaces/{id}/documents` | `{ name, content? }` → 201: EDITOR. Without content, the document starts as an empty draft. |
+| `GET /api/v1/workspaces/{id}/documents` | `?q=&page=&size=` → `{ items, page, size, total }`, newest first, without content: VIEWER |
+| `GET /api/v1/documents/{id}` | `{ …, revision, role, content }` plus `ETag: "<revision>"`: VIEWER |
+| `PUT /api/v1/documents/{id}/content` | `If-Match: "<revision>"`, `{ content }` → `{ documentId, revision, savedAt }`: EDITOR. 409 `revision_conflict` (with `currentRevision`) if stale; 428 without If-Match; 413 if too large. |
+| `PATCH /api/v1/documents/{id}` | `{ name }`: EDITOR. Also renames the draft and is a new revision. |
+| `POST /api/v1/documents/{id}/duplicate` | → 201 "Copy of …", revision 1: EDITOR |
+| `DELETE /api/v1/documents/{id}` | → 204, soft delete: EDITOR |
+| `GET /api/v1/documents/{id}/versions` | Snapshots, newest first: VIEWER |
+| `GET /api/v1/documents/{id}/versions/{versionId}` | One snapshot with its content: VIEWER |
+| `POST /api/v1/documents/{id}/versions` | `{ summary? }` → 201, a named snapshot of the current content: EDITOR |
+| `GET /api/v1/organizations/{id}/audit-log` | `?limit=` → newest audit entries: OWNER / ORG_ADMIN |
+
 Every other route needs a valid access token. Without one you get 401, even for routes that don't exist.
+
+## Documents
+
+- **Content:** the editor's whole draft object, stored in a JSONB column as given (values preserved; key order and whitespace aren't).
+  - It's limited to `app.documents.max-content-bytes` (20 MB): pictures are embedded in drafts for now. Moving them to object storage is a later step.
+  - The document's `name` follows the draft's `name` on every save, so the editor's title is the document name.
+- **Revisions:** they start at 1 and go up by 1 on every content save and every rename.
+  - A save must send the revision it loaded in `If-Match`. One `UPDATE … WHERE revision = ?` either applies it or changes nothing, so a stale or simultaneous save gets **409** and never overwrites newer content. The response carries `currentRevision`.
+  - This is exactly what the editor's `ApiStorageAdapter` expects; it was checked against the running API.
+- **Versions:**
+  - a save takes an automatic snapshot (`AUTO`) when the newest snapshot is older than `app.documents.checkpoint-interval` (10 minutes), so not on every keystroke;
+  - `POST …/versions` takes a named one (`NAMED`).
+  - Restoring a version isn't built yet. Its content can be read and saved back.
+- **Soft delete:** `deleted_at` is set. The document vanishes from lists and reads, but the row and its versions stay.
+- **Tenant safety:** every call checks the caller's role in the document's workspace first. No access → 404 `document_not_found`. Composite foreign keys tie each document (and each version) to its workspace's organization.
+- **Audit log:** `organization.created/renamed`, `workspace.created/renamed`, `document.created/renamed/duplicated/deleted/version_created`. Ordinary saves are deliberately left out of the log.
 
 ## Tenants and permissions
 
@@ -141,5 +177,5 @@ Throw `ApiException(status, code, message)` for deliberate errors. Unexpected ex
 - **Migrations so far:**
   - `V1__baseline.sql`;
   - `V2__users_and_refresh_tokens.sql`;
-  - `V3__organizations_and_workspaces.sql`.
-- **Still to come**, with the milestone that uses them: documents, versions and audit logs, with document persistence.
+  - `V3__organizations_and_workspaces.sql`;
+  - `V4__documents_versions_audit.sql`.

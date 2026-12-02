@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.util.List;
 import java.util.UUID;
 
+import com.karthikdocs.audit.AuditService;
 import com.karthikdocs.organization.OrgRole;
 import com.karthikdocs.permission.PermissionService;
 import com.karthikdocs.permission.PermissionService.WorkspaceAccess;
@@ -20,13 +21,15 @@ public class WorkspaceService {
   private final WorkspaceMemberRepository members;
   private final PermissionService permissions;
   private final Clock clock;
+  private final AuditService audit;
 
   public WorkspaceService(WorkspaceRepository workspaces, WorkspaceMemberRepository members,
-      PermissionService permissions, Clock clock) {
+      PermissionService permissions, AuditService audit, Clock clock) {
     this.workspaces = workspaces;
     this.members = members;
     this.permissions = permissions;
     this.clock = clock;
+    this.audit = audit;
   }
 
   /**
@@ -43,7 +46,9 @@ public class WorkspaceService {
   @Transactional
   public WorkspaceResponse create(UUID organizationId, String name, UUID userId) {
     permissions.requireOrgRole(userId, organizationId, OrgRole.ORG_ADMIN);
-    return WorkspaceResponse.of(createWithAdmin(organizationId, name, userId), WorkspaceRole.WORKSPACE_ADMIN);
+    Workspace ws = createWithAdmin(organizationId, name, userId);
+    audit.record(organizationId, userId, "workspace.created", "workspace", ws.getId(), java.util.Map.of("name", ws.getName()));
+    return WorkspaceResponse.of(ws, WorkspaceRole.WORKSPACE_ADMIN);
   }
 
   /** Workspaces of the organization the user can see: all for owners/admins, else their memberships. */
@@ -68,6 +73,7 @@ public class WorkspaceService {
   public WorkspaceResponse rename(UUID workspaceId, String name, UUID userId) {
     WorkspaceAccess a = permissions.requireWorkspaceRole(userId, workspaceId, WorkspaceRole.WORKSPACE_ADMIN);
     a.workspace().rename(name.trim(), clock.instant());
+    audit.record(a.workspace().getOrganizationId(), userId, "workspace.renamed", "workspace", workspaceId, java.util.Map.of("name", a.workspace().getName()));
     return WorkspaceResponse.of(workspaces.saveAndFlush(a.workspace()), a.role());
   }
 

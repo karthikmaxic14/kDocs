@@ -9,6 +9,7 @@ import java.util.UUID;
 import com.karthikdocs.organization.OrganizationDtos.OrganizationMemberResponse;
 import com.karthikdocs.organization.OrganizationDtos.OrganizationOverview;
 import com.karthikdocs.organization.OrganizationDtos.OrganizationResponse;
+import com.karthikdocs.audit.AuditService;
 import com.karthikdocs.permission.PermissionService;
 import com.karthikdocs.user.User;
 import com.karthikdocs.workspace.Workspace;
@@ -30,14 +31,16 @@ public class OrganizationService {
   private final WorkspaceService workspaces;
   private final PermissionService permissions;
   private final Clock clock;
+  private final AuditService audit;
 
   public OrganizationService(OrganizationRepository organizations, OrganizationMemberRepository members,
-      WorkspaceService workspaces, PermissionService permissions, Clock clock) {
+      WorkspaceService workspaces, PermissionService permissions, AuditService audit, Clock clock) {
     this.organizations = organizations;
     this.members = members;
     this.workspaces = workspaces;
     this.permissions = permissions;
     this.clock = clock;
+    this.audit = audit;
   }
 
   /** A new organization owned by {@code owner}, with a default workspace they administer. One transaction. */
@@ -47,6 +50,7 @@ public class OrganizationService {
     Organization org = organizations.saveAndFlush(new Organization(clean, uniqueSlug(clean), clock.instant()));
     members.saveAndFlush(new OrganizationMember(org.getId(), owner.getId(), OrgRole.OWNER, clock.instant()));
     Workspace ws = workspaces.createWithAdmin(org.getId(), DEFAULT_WORKSPACE_NAME, owner.getId());
+    audit.record(org.getId(), owner.getId(), "organization.created", "organization", org.getId(), java.util.Map.of("name", org.getName()));
     return new Created(org, ws);
   }
 
@@ -75,6 +79,7 @@ public class OrganizationService {
     OrgRole role = permissions.requireOrgRole(userId, organizationId, OrgRole.ORG_ADMIN);
     Organization org = organizations.findById(organizationId).orElseThrow();
     org.rename(name.trim(), clock.instant());   // the slug stays: links keep working
+    audit.record(organizationId, userId, "organization.renamed", "organization", organizationId, java.util.Map.of("name", org.getName()));
     return OrganizationResponse.of(organizations.saveAndFlush(org), role);
   }
 

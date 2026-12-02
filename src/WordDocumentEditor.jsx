@@ -2601,6 +2601,18 @@ const CSS = `
 .kwx-sheet .kwx-ph{border-style:solid}
 @media (max-width:640px){.kwx-pv-meta,.kwx-pv-hint{display:none}.kwx .kwx-pv-btn{padding:0 9px}}
 
+/* Fill in variables before previewing */
+.kwx-dlg.kwx-filldlg{width:min(520px,100%)}
+.kwx-fill-sub{margin:0 0 12px;font-size:12.5px;line-height:1.5;color:var(--ink-2)}
+.kwx-fill-list{display:flex;flex-direction:column;gap:10px;max-height:min(52vh,460px);overflow:auto;padding:2px}
+.kwx-dlg .kwx-fill-row{display:flex;flex-direction:column;gap:4px}
+.kwx-fill-name{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;font-size:12.5px;font-weight:600;color:var(--ink)}
+.kwx-fill-name code{font:11px ui-monospace,"Cascadia Mono",Consolas,monospace;font-weight:400;color:var(--ink-3)}
+.kwx-fill-name em{font-style:normal;font-weight:400;font-size:11px;color:var(--ink-3)}
+.kwx-fill-row input{height:32px;border:1px solid var(--line-2);border-radius:7px;padding:0 9px;font:inherit;font-size:13px;color:var(--ink);background:#fff}
+.kwx-fill-row input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
+.kwx-pv-filled{padding:2px 8px;border-radius:999px;background:rgba(46,158,91,.18);color:#bfe9cf;font-size:11.5px;font-weight:600;white-space:nowrap}
+@media (max-width:640px){.kwx-pv-filled{display:none}}
 /* Paragraph dialog */
 .kwx-scrim{position:fixed;inset:0;z-index:150;display:grid;place-items:center;background:rgba(16,24,40,.32);padding:16px;animation:kwx-in .12s ease-out}
 .kwx-dlg{width:min(460px,100%);max-height:calc(100vh - 32px);overflow:auto;background:#fff;border-radius:12px;box-shadow:var(--shadow-lg);border:1px solid var(--line)}
@@ -3324,6 +3336,53 @@ const countVars = (text) => {
 const varKey = (m) => [...m.entries()].map(([k, v]) => `${k}\u0001${v}`).sort().join("\u0002");
 const varToken = (name) => "${" + name + "}";
 
+/* Replace ${Name} tokens under root with values[Name] (blank or missing: left as is),
+   in place in the text nodes, so every run keeps its formatting. A token split
+   across runs gets its value in the first run. Returns the [node, original text]
+   pairs, so a temporary fill can be put back exactly. */
+function substituteVariables(root, values) {
+  const changed = new Map();
+  if (!root || !values) return changed;
+  const BLOCK = "p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,div";
+  let text = "";
+  const map = [];
+  let lastBlock;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const blk = n.parentElement?.closest(BLOCK);
+    if (blk !== lastBlock) { text += "\n"; lastBlock = blk; }
+    map.push([text.length, n]);
+    text += n.data;
+  }
+  const at = (pos, isEnd) => {
+    for (let i = map.length - 1; i >= 0; i--) {
+      const [s, n] = map[i];
+      if (isEnd ? s < pos : s <= pos) return [n, Math.min(pos - s, n.data.length)];
+    }
+    return null;
+  };
+  const edit = (node, data) => {
+    if (!changed.has(node)) changed.set(node, node.data);
+    node.data = data;
+  };
+  /* Last first: earlier matches keep their offsets. */
+  for (const m of [...text.matchAll(VAR_RE)].reverse()) {
+    const value = values[m[1].trim()];
+    if (value === undefined || value === null || String(value) === "") continue;
+    const a = at(m.index, false), z = at(m.index + m[0].length, true);
+    if (!a || !z) continue;
+    const [sn, so] = a, [en, eo] = z;
+    if (sn === en) {
+      edit(sn, sn.data.slice(0, so) + value + sn.data.slice(eo));
+      continue;
+    }
+    edit(en, en.data.slice(eo));
+    for (let i = map.findIndex((x) => x[1] === en) - 1; i >= 0 && map[i][1] !== sn; i--) edit(map[i][1], "");
+    edit(sn, sn.data.slice(0, so) + value);
+  }
+  return changed;
+}
+
 /* Tint every ${…} in the page and in headers/footers. Text runs are joined per
    paragraph, so a variable split across differently formatted runs (as Word
    often saves them) is still found; a token never spans two paragraphs.
@@ -3334,7 +3393,8 @@ function paintVariableHighlights() {
   if (!css || !css.highlights || typeof Highlight === "undefined") return;
   const ranges = [];
   const BLOCK = "p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,div";
-  document.querySelectorAll(".kwx-doc, .kwx-hfw").forEach((root) => {
+  /* The live page and bands only: the PDF preview's page copies show values or plain tokens, never the tint. */
+  [...document.querySelectorAll(".kwx-doc, .kwx-hfw")].filter((el) => !el.closest(".kwx-sheet")).forEach((root) => {
     let text = "";
     const map = [];               // [start offset in text, text node]
     let lastBlock;
@@ -5627,23 +5687,69 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
      browser's print engine, so the PDF keeps real, selectable text. */
   const [pdfView, setPdfView] = useState(null);   // { html: string[], w, h, name }
   const [pvZoom, setPvZoom] = useState("fit");
-  const openPdfPreview = () => {
+  /* Preview, Ctrl+P, Export → PDF: if the document uses variables, ask for their
+     values first (built-ins pre-filled); the preview then shows them filled in. */
+  const [fillDlg, setFillDlg] = useState(null);           // { names: [...], values: { name: value } }
+  const [fillValues, setFillValues] = useState({});       // remembered while the editor is open
+  const requestPreview = () => {
+    setMenu(false);
+    setPop(null);
+    const names = [...new Set([...bodyVars.keys(), ...hfVars.keys()])];
+    if (!names.length) { openPdfPreview(null); return; }
+    const builtin = {
+      "Current date": fmtDate(new Date()),
+      "Current time": new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      "Document name": name || "",
+    };
+    const order = (n) => (n in builtin ? 1 : 0);
+    names.sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+    const values = {};
+    names.forEach((n) => { values[n] = fillValues[n] ?? builtin[n] ?? ""; });
+    setFillDlg({ names, values });
+  };
+  const previewWithValues = (values) => {
+    setFillDlg(null);
+    if (values) setFillValues((v) => ({ ...v, ...values }));
+    openPdfPreview(values);
+  };
+
+  /* Wait until React has re-rendered the page sheets after a layout change. */
+  const nextFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+  const openPdfPreview = async (values = null) => {
     setMenu(false);
     setPop(null);
     clearPicture();
     const src = pagesRef.current;
     if (!src) return;
+    /* Fill the variables in the live page for a moment, so the layout (line and
+       page breaks) is computed with the real values; snapshot; then put every
+       text node back exactly as it was. The document itself never changes. */
+    const filled = values && Object.values(values).some((v) => String(v ?? "").trim() !== "");
+    let originals = null;
+    if (filled) {
+      originals = substituteVariables(editRef.current, values);
+      measure();
+      await nextFrames();
+    }
+    const pageCount = src.querySelectorAll(":scope > .kwx-page").length || pages;
     const c = src.cloneNode(true);
+    if (originals) {
+      originals.forEach((data, node) => { node.data = data; });
+      measure();
+      substituteVariables(c, values);      // headers and footers in the snapshot
+    }
     c.querySelectorAll(".kwx-guide, .kwx-pn, .kwx-gap, .kwx-pic, .kwx-hf-label, .kwx-hf-tools").forEach((e) => e.remove());
     c.querySelectorAll("mark.kwx-hit").forEach((m) => m.replaceWith(document.createTextNode(m.textContent)));
     c.querySelectorAll("[contenteditable]").forEach((e) => e.removeAttribute("contenteditable"));
     c.querySelectorAll(".active, .sel, .kwx-painting").forEach((e) => e.classList.remove("active", "sel", "kwx-painting"));
     c.querySelectorAll("[id]").forEach((e) => e.removeAttribute("id"));
     const inner = c.innerHTML;
-    const html = Array.from({ length: pages }, (_, i) =>
-      `<div class="kwx-pages" style="top:${-i * stride}px;width:${pw}px;height:${stackH}px">${inner}</div>`);
+    const fullH = pageCount * ph + (pageCount - 1) * GAP;
+    const html = Array.from({ length: pageCount }, (_, i) =>
+      `<div class="kwx-pages" style="top:${-i * stride}px;width:${pw}px;height:${fullH}px">${inner}</div>`);
     const safe = (name || "document").replace(/[^\w\-. ]+/g, "").trim() || "document";
-    setPdfView({ html, w: pw, h: ph, name: safe });
+    setPdfView({ html, w: pw, h: ph, name: safe, filled: !!filled });
   };
   const savePdf = async () => {
     if (!pdfView) return;
@@ -5730,7 +5836,7 @@ html,body{margin:0;padding:0;background:#fff}
     if (!meta) return;
     const k = e.key.toLowerCase();
     if (k === "s") { e.preventDefault(); exportAs("docx"); }
-    if (k === "p") { e.preventDefault(); openPdfPreview(); }
+    if (k === "p") { e.preventDefault(); requestPreview(); }
     if (k === "f") { e.preventDefault(); setFind({ q: "", r: "" }); }
     if (k === "k") { e.preventDefault(); addLink(); }
     if (k === "\\") { e.preventDefault(); cmd("removeFormat"); }
@@ -5863,6 +5969,42 @@ html,body{margin:0;padding:0;background:#fff}
         );
       })()}
 
+      {/* ── Fill in variables before previewing ── */}
+      {fillDlg && (
+        <div className="kwx-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) setFillDlg(null); }} onClick={(e) => e.stopPropagation()}>
+          <form className="kwx-dlg kwx-filldlg" role="dialog" aria-modal="true" aria-labelledby="kwx-fill-title" noValidate
+            onSubmit={(e) => { e.preventDefault(); previewWithValues(fillDlg.values); }}
+            onKeyDown={(e) => { if (e.key === "Escape") setFillDlg(null); }}>
+            <h3 id="kwx-fill-title">Fill in the variables</h3>
+            <div className="kwx-dlg-body">
+              <p className="kwx-fill-sub">
+                This document uses {fillDlg.names.length} variable{fillDlg.names.length === 1 ? "" : "s"}. The preview shows it
+                with these values; the document itself isn't changed. Leave a field empty to show the variable as it is.
+              </p>
+              <div className="kwx-fill-list">
+                {fillDlg.names.map((n, i) => {
+                  const uses = (bodyVars.get(n) || 0) + (hfVars.get(n) || 0);
+                  return (
+                    <label key={n} className="kwx-fill-row">
+                      <span className="kwx-fill-name">{n}<code>{varToken(n)}</code>{uses > 1 && <em>used {uses}×</em>}</span>
+                      <input type="text" autoFocus={i === 0} value={fillDlg.values[n] ?? ""} placeholder={`Value for ${n}`}
+                        onChange={(e) => setFillDlg((d) => ({ ...d, values: { ...d.values, [n]: e.target.value } }))} />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="kwx-dlg-foot">
+              <button type="button" className="kwx-btn" style={{ marginRight: "auto" }} onClick={() => previewWithValues(null)}>
+                Preview without values
+              </button>
+              <button type="button" className="kwx-btn" onClick={() => setFillDlg(null)}>Cancel</button>
+              <button type="submit" className="kwx-btn solid">Preview</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* ── PDF preview ── */}
       {pdfView && (() => {
         const avail = Math.max(320, window.innerWidth - 96);
@@ -5876,7 +6018,13 @@ html,body{margin:0;padding:0;background:#fff}
               <FileText size={15} />
               <b className="kwx-pv-name">{pdfView.name}.pdf</b>
               <span className="kwx-pv-meta">{pdfView.html.length} {pdfView.html.length === 1 ? "page" : "pages"} · {pageSize}</span>
+              {pdfView.filled && <span className="kwx-pv-filled">Filled with your values</span>}
               <div className="kwx-spring" />
+              {(bodyVars.size > 0 || hfVars.size > 0) && (
+                <button className="kwx-pv-btn" onClick={() => { setPdfView(null); requestPreview(); }} title="Change the variable values">
+                  Edit values
+                </button>
+              )}
               <select className="kwx-pv-zoom" aria-label="Zoom" value={String(pvZoom)}
                 onChange={(e) => setPvZoom(e.target.value === "fit" ? "fit" : +e.target.value)}>
                 <option value="fit">Fit width</option>
@@ -5919,7 +6067,7 @@ html,body{margin:0;padding:0;background:#fff}
         <button className="kwx-btn" onClick={() => fileRef.current?.click()} disabled={busy}>
           <Upload size={14} /> {busy ? "Opening…" : "Open"}
         </button>
-        <button className="kwx-btn" onClick={openPdfPreview} title="PDF preview  (Ctrl+P)">
+        <button className="kwx-btn" onClick={requestPreview} title="PDF preview  (Ctrl+P)">
           <Eye size={14} /> Preview
         </button>
         <div className="kwx-pop">
@@ -5932,7 +6080,7 @@ html,body{margin:0;padding:0;background:#fff}
               {[["docx", "Word document", ".docx"], ["pdf", "PDF", ".pdf"], ["html", "Web page", ".html"],
                 ["md", "Markdown", ".md"], ["txt", "Plain text", ".txt"]].map(([k, label, ext]) => (
                 <button key={k} className="kwx-o" style={{ display: "flex", justifyContent: "space-between", padding: "7px 8px" }}
-                  onClick={() => (k === "pdf" ? openPdfPreview() : exportAs(k))}>
+                  onClick={() => (k === "pdf" ? requestPreview() : exportAs(k))}>
                   <span>{label}</span>
                   <span className="kwx-micro">{ext}</span>
                 </button>

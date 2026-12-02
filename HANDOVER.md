@@ -190,7 +190,14 @@ The editor takes three optional props. With none, it behaves exactly as before: 
 
 ### 3.7 Backend (`backend/`)
 
-- **Status:** Milestones 1 (foundation), 2 (authentication) and 3 (organizations and workspaces) are done.
+- **Status:** Milestones 1 (foundation), 2 (authentication), 3 (organizations and workspaces) and 4 (documents) are done.
+- **Documents:**
+  - create, list (search and paging), get, save content, rename, duplicate, soft delete, versions, audit log;
+  - drafts are stored unchanged in JSONB, up to 20 MB, with pictures embedded for now;
+  - saves are revision-checked (`If-Match`): a stale save gets 409 `revision_conflict` with `currentRevision`, never an overwrite;
+  - an automatic version snapshot at most every 10 minutes, plus named ones on request.
+
+  The editor's `ApiStorageAdapter` was run against the real API (load, save, stale-tab conflict). The editor isn't wired to it in the app yet: that's Milestone 5.
 - **Tenant model:**
   - organizations → workspaces, with memberships and roles;
   - `PermissionService` decides all access: non-members get 404, too low a role gets 403;
@@ -303,7 +310,12 @@ Every item below was verified in the running app (headless Edge driven by playwr
 - It also has search, add (validated: no `$ { }`, at most 60 characters, no duplicates) and remove. Removing a variable from the list leaves its uses in the document alone.
 - Clicking a variable types `${Name}` at the cursor with `insertText`. It takes the surrounding run's formatting exactly, and one Ctrl+Z undoes it.
 - **Verified:** inserted into red, bold, 16pt Georgia text, it exports to Word inside that same run (`<w:color C00000/>`, `<w:sz 32/>`, Georgia, bold).
-- **Not built yet:** filling values in (generation). That's the later templates and generation milestone.
+- **Filled preview:** Preview (and Ctrl+P, and Export → PDF) first checks for variables.
+  - **No variables:** the preview opens straight away.
+  - **Variables found:** a "Fill in the variables" form opens. Built-ins are pre-filled (today's date, the time, the document name), and values are remembered while the editor is open.
+  - **How it's built:** `openPdfPreview(values)` fills the values into the live page's text nodes (`substituteVariables`, which keeps every run's formatting and handles tokens split across runs). It re-runs layout, so longer values re-paginate, snapshots the pages, then puts every text node back exactly.
+  - **The document never changes.** The viewer shows a "Filled with your values" badge and an **Edit values** button.
+- **Not built yet:** generating real documents from values (server side). That's the later templates and generation milestone.
 - **Layout:** Page setup shows only under the Outline tab, so the Variables list gets the full height.
 - **Gotcha:** this module defines its own `CSS` constant (the stylesheet string), which hides the browser's global `CSS`. Use `window.CSS` for browser CSS APIs.
 
