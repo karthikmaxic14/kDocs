@@ -46,7 +46,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
  * GET    /generations?workspaceId=…             your jobs in a workspace, newest first
  * GET    /generations/{jobId}                   one job: status, progress, files
  * GET    /generations/{jobId}/file              all its PDFs as one ZIP
- * GET    /generations/{jobId}/files/{index}     one PDF
+ * GET    /generations/{jobId}/files/{index}     one file (PDF, or Word when asked for)
  * DELETE /generations/{jobId}                   delete the job and its files (stops it if running)
  */
 @RestController
@@ -76,12 +76,12 @@ public class GenerationController {
     return accepted(generations.submitData(currentUser.id(jwt), req));
   }
 
-  /** From a data file, as multipart/form-data: templateId, file, and optionally sheet, fileName, name, fields (JSON). */
+  /** From a data file, as multipart/form-data: templateId, file, and optionally sheet, fileName, name, fields (JSON), formats ("pdf,docx"). */
   @PostMapping(path = "/generations", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
   public ResponseEntity<GenerationResponse> submitDataFile(@AuthenticationPrincipal Jwt jwt, @RequestParam UUID templateId,
       @RequestPart("file") MultipartFile file, @RequestParam(required = false) String sheet,
       @RequestParam(required = false) String fileName, @RequestParam(required = false) String name,
-      @RequestParam(required = false) String fields) throws IOException {
+      @RequestParam(required = false) String fields, @RequestParam(required = false) String formats) throws IOException {
     Map<String, String> map = null;
     if (fields != null && !fields.isBlank()) {
       try {
@@ -92,7 +92,8 @@ public class GenerationController {
       }
     }
     return accepted(generations.submitDataFile(currentUser.id(jwt), templateId, file.getOriginalFilename(), file.getBytes(),
-        sheet, fileName, name, map));
+        sheet, fileName, name, map, formats == null || formats.isBlank() ? null
+            : java.util.Arrays.stream(formats.split("[,\\s]+")).filter(f -> !f.isBlank()).map(String::strip).toList()));
   }
 
   private static ResponseEntity<GenerationResponse> accepted(GenerationResponse job) {
@@ -127,7 +128,9 @@ public class GenerationController {
   public ResponseEntity<Resource> file(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID jobId, @PathVariable int index) {
     Path p = generations.file(currentUser.id(jwt), jobId, index);
     return ResponseEntity.ok()
-        .contentType(MediaType.APPLICATION_PDF)
+        .contentType(p.getFileName().toString().endsWith(".docx")
+            ? MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            : MediaType.APPLICATION_PDF)
         .header(HttpHeaders.CONTENT_DISPOSITION, attachment(p.getFileName().toString()))
         .cacheControl(CacheControl.noStore())
         .body(new FileSystemResource(p));

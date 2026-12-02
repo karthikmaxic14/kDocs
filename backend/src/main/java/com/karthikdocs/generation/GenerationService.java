@@ -110,12 +110,13 @@ public class GenerationService {
     }
     String text = json.writeValueAsString(records);
     if (text.length() > props.maxDataBytes()) throw dataTooLarge();
-    return queueData(userId, doc, Map.of("kind", "text", "text", text), req.fileName(), req.name(), req.fields(), records.size());
+    return queueData(userId, doc, Map.of("kind", "text", "text", text), req.fileName(), req.name(), req.fields(), req.formats(),
+        records.size());
   }
 
   /** An API job with a data file: Excel (.xlsx), CSV / TSV, or JSON. */
   public GenerationResponse submitDataFile(UUID userId, UUID templateId, String fileName, byte[] bytes, String sheet,
-      String namePattern, String name, Map<String, String> fields) {
+      String namePattern, String name, Map<String, String> fields, List<String> formats) {
     DocumentAccess doc = documents.requireAccess(userId, templateId, WorkspaceRole.VIEWER);
     if (bytes == null || bytes.length == 0) throw bad("data_missing", "Send the data file as the \"file\" part.");
     if (bytes.length > props.maxDataBytes()) throw dataTooLarge();
@@ -137,11 +138,12 @@ public class GenerationService {
     } else {
       throw bad("data_unsupported", "Send an Excel workbook (.xlsx), a CSV or TSV file, or JSON.");
     }
-    return queueData(userId, doc, data, namePattern, name, fields, 0);
+    return queueData(userId, doc, data, namePattern, name, fields, formats, 0);
   }
 
   private GenerationResponse queueData(UUID userId, DocumentAccess doc, Map<String, Object> data, String fileName, String name,
-      Map<String, String> fields, int total) {
+      Map<String, String> fields, List<String> formats, int total) {
+    List<String> wanted = formats(formats);
     if (fileName != null && fileName.length() > 200) throw bad("file_name_invalid", "fileName can be at most 200 characters.");
     if (name != null && name.length() > 200) throw bad("name_invalid", "name can be at most 200 characters.");
     if (fields != null && (fields.size() > 200 || fields.entrySet().stream()
@@ -150,7 +152,7 @@ public class GenerationService {
     }
     String content = jdbc.queryForObject("select content::text from documents where id = ?", String.class, doc.id());
     String jobName = blankToNull(name);
-    LayoutJob job = new LayoutJob(content, data, blankToNull(fileName), jobName, fields == null ? Map.of() : fields, props.maxRecords());
+    LayoutJob job = new LayoutJob(content, data, blankToNull(fileName), jobName, fields == null ? Map.of() : fields, props.maxRecords(), wanted);
     String shown = jobName != null ? safeFileName(jobName, "Documents")
         : safeFileName(doc.name() + (total > 0 ? " (" + total + (total == 1 ? " document)" : " documents)") : ""), "Documents");
     return queue(userId, doc, DATA, job, shown, total);
@@ -299,6 +301,7 @@ public class GenerationService {
   // ── validation ────────────────────────────────────────────────────
 
   void validate(GenerateRequest req) {
+    formats(req.formats());
     if (req.records().size() > props.maxRecords()) {
       throw bad("too_many_records", "At most " + props.maxRecords() + " documents can be generated in one job.");
     }
@@ -310,6 +313,12 @@ public class GenerationService {
     }
     for (RecordInput r : req.records()) {
       bytes += r.body().length();
+      if (req.makes("docx")) {
+        if (r.docx() == null || !r.docx().startsWith("UEsDB") || !BASE64.matcher(r.docx()).matches()) {
+          throw bad("invalid_docx", "Each document needs its Word file (base64 .docx) when Word files are asked for.");
+        }
+        bytes += r.docx().length();
+      }
       checkRefs(r.body(), assets.size());
     }
     checkRefs(req.head(), assets.size());
@@ -317,6 +326,17 @@ public class GenerationService {
       throw new ApiException(HttpStatus.CONTENT_TOO_LARGE, "generation_too_large",
           "These documents are too large to generate in one job. Try fewer rows at a time.");
     }
+  }
+
+  private static final Pattern BASE64 = Pattern.compile("[A-Za-z0-9+/]+={0,2}");
+
+  /** What to make of each document: "pdf" (the default) and/or "docx", in that order. */
+  static List<String> formats(List<String> formats) {
+    if (formats == null || formats.isEmpty()) return List.of("pdf");
+    for (String f : formats) {
+      if (!"pdf".equals(f) && !"docx".equals(f)) throw bad("formats_invalid", "formats can hold \"pdf\" and \"docx\".");
+    }
+    return formats.contains("pdf") ? (formats.contains("docx") ? List.of("pdf", "docx") : List.of("pdf")) : List.of("docx");
   }
 
   /** data:type/subtype[;param=value][;base64],payload with URL-safe payload characters only (no quotes, spaces or brackets). */

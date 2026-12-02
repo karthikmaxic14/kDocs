@@ -9,6 +9,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -132,15 +133,19 @@ public class GenerationWorker {
       }
       removePdfs(dir);                                  // from an interrupted attempt
       List<String> names = GenerationService.entryNames(req.records());
+      boolean pdf = req.makes("pdf"), docx = req.makes("docx");
       AtomicInteger done = new AtomicInteger();
       List<CompletableFuture<Void>> parts = new ArrayList<>();
       for (int i = 0; i < req.records().size(); i++) {
         int n = i;
         parts.add(CompletableFuture.runAsync(() -> {
           if (stop.get() || stopping) throw new CompletionException(new Stopped());
-          byte[] pdf = renderWithRetry(GenerationService.html(req, req.records().get(n)), req.width(), req.height());
           try {
-            Files.write(dir.resolve(names.get(n)), pdf);
+            if (pdf) {
+              Files.write(dir.resolve(names.get(n)),
+                  renderWithRetry(GenerationService.html(req, req.records().get(n)), req.width(), req.height()));
+            }
+            if (docx) Files.write(dir.resolve(docxName(names.get(n))), Base64.getDecoder().decode(req.records().get(n).docx()));
           } catch (IOException e) {
             throw new CompletionException(e);
           }
@@ -160,10 +165,12 @@ public class GenerationWorker {
 
       List<Map<String, Object>> files = new ArrayList<>();
       long size = 0;
-      for (String name : names) {
-        long s = Files.size(dir.resolve(name));
-        size += s;
-        files.add(Map.of("name", name, "size", s));
+      for (String pdfName : names) {
+        for (String name : pdf && docx ? List.of(pdfName, docxName(pdfName)) : List.of(docx ? docxName(pdfName) : pdfName)) {
+          long s = Files.size(dir.resolve(name));
+          size += s;
+          files.add(Map.of("name", name, "size", s));
+        }
       }
       Instant now = clock.instant();
       int updated = jdbc.update("""
@@ -237,9 +244,14 @@ public class GenerationWorker {
     }
   }
 
+  static String docxName(String pdfName) {
+    return pdfName.substring(0, pdfName.length() - 4) + ".docx";
+  }
+
+  /** The files an interrupted attempt made. */
   private static void removePdfs(Path dir) {
     if (!Files.isDirectory(dir)) return;
-    try (DirectoryStream<Path> pdfs = Files.newDirectoryStream(dir, "*.pdf")) {
+    try (DirectoryStream<Path> pdfs = Files.newDirectoryStream(dir, "*.{pdf,docx}")) {
       for (Path p : pdfs) Files.deleteIfExists(p);
     } catch (IOException ignored) {
       // the next attempt clears them again

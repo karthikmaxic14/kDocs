@@ -2680,6 +2680,7 @@ const CSS = `
 .kwx-gen-names input{height:30px;border:1px solid var(--line-2);border-radius:7px;padding:0 9px;font:12.5px ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--ink)}
 .kwx-gen-names input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
 .kwx-gen-hint{grid-column:2;font-size:12px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kwx-dlg label.kwx-gen-docx{grid-column:2;display:flex;flex-direction:row;justify-content:flex-start;align-items:center;gap:7px;font-size:12.5px;font-weight:400;color:var(--ink-2);cursor:pointer;margin-top:4px}.kwx-dlg label.kwx-gen-docx input{margin:0;width:auto;height:auto}
 .kwx-gen-hint b{color:var(--ink-2);font-weight:600}
 p.kwx-gen-hint{margin:0 0 6px}
 @media (max-width:640px){.kwx-gen-out{grid-template-columns:1fr}.kwx-gen-names{grid-template-columns:1fr}.kwx-gen-hint{grid-column:1}}
@@ -5878,30 +5879,38 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     return d;
   };
 
+  /* The document as a Word file (bytes). With values, every ${…} in the body, headers and
+     footers is filled in first: one Word file per record when generating from data. */
+  const docxBytes = (body = cleanBody(), values = null) => {
+    const safe = (name || "document").replace(/[^\w\-. ]+/g, "").trim() || "document";
+    Array.from(body.querySelectorAll("img")).forEach((img) => {
+      const w = parseInt(img.getAttribute("width") || "0", 10);
+      const h = parseInt(img.getAttribute("height") || "0", 10);
+      img.width = w; img.height = h;
+    });
+    if (values) substituteVariables(body, values);
+    const hfCtx = { page: 1, total: pages, date: fmtDate(new Date()), filename: safe };
+    const hf = (html) => { const el = buildHfEl(html, hfCtx); if (values) substituteVariables(el, values); return el; };
+    return buildDocx(body, {
+      title: safe, page: pageSize, margin, ml, mr,
+      header: hfOn.header ? hf(headerHtml) : null,
+      footer: hfOn.footer ? hf(footerHtml) : null,
+      headerFirst: hfOn.header && firstDiff ? hf(headerFirstHtml) : null,
+      footerFirst: hfOn.footer && firstDiff ? hf(footerFirstHtml) : null,
+      headerEven: hfOn.header && evenOdd ? hf(headerEvenHtml) : null,
+      footerEven: hfOn.footer && evenOdd ? hf(footerEvenHtml) : null,
+      evenOdd: evenOdd && (hfOn.header || hfOn.footer),
+      headerDist, footerDist, pageBorder,
+    });
+  };
+
   const exportAs = (kind) => {
     setMenu(false);
     const body = cleanBody();
     const safe = (name || "document").replace(/[^\w\-. ]+/g, "").trim() || "document";
     try {
       if (kind === "docx") {
-        Array.from(body.querySelectorAll("img")).forEach((img) => {
-          const w = parseInt(img.getAttribute("width") || "0", 10);
-          const h = parseInt(img.getAttribute("height") || "0", 10);
-          img.width = w; img.height = h;
-        });
-        const hfCtx = { page: 1, total: pages, date: fmtDate(new Date()), filename: safe };
-        const bytes = buildDocx(body, {
-          title: safe, page: pageSize, margin, ml, mr,
-          header: hfOn.header ? buildHfEl(headerHtml, hfCtx) : null,
-          footer: hfOn.footer ? buildHfEl(footerHtml, hfCtx) : null,
-          headerFirst: hfOn.header && firstDiff ? buildHfEl(headerFirstHtml, hfCtx) : null,
-          footerFirst: hfOn.footer && firstDiff ? buildHfEl(footerFirstHtml, hfCtx) : null,
-          headerEven: hfOn.header && evenOdd ? buildHfEl(headerEvenHtml, hfCtx) : null,
-          footerEven: hfOn.footer && evenOdd ? buildHfEl(footerEvenHtml, hfCtx) : null,
-          evenOdd: evenOdd && (hfOn.header || hfOn.footer),
-          headerDist, footerDist, pageBorder,
-        });
-        download(bytes, `${safe}.docx`, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        download(docxBytes(body), `${safe}.docx`, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
       } else if (kind === "html") {
         download(HTML_SHELL(safe, body.innerHTML), `${safe}.html`, "text/html;charset=utf-8");
       } else if (kind === "md") {
@@ -6036,7 +6045,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
      The data itself is never saved with the document. */
   const [gen, setGen] = useState({
     open: false, step: "data", text: "", fileName: "", sheets: null, sheet: 0, fileError: null, mapping: {},
-    output: generator ? "files" : "combined", pattern: null, error: null,
+    output: generator ? "files" : "combined", pattern: null, error: null, docx: false,
   });
   const [genRun, setGenRun] = useState(null);                 // { phase, done, total } while generating
   const [genQueued, setGenQueued] = useState(null);           // { id, total, name } once a job is sent
@@ -6137,7 +6146,21 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   };
   /* Laid-out records → the job the server prints: fonts and pictures sent once (kd-asset:N),
      one file name per record from the pattern. */
-  const packJob = async (laid, pattern, jobName = null) => {
+  const packJob = async (laid, pattern, jobName = null, formats = ["pdf"]) => {
+    const job = await packPages(laid, pattern, jobName);
+    const wantDocx = formats.includes("docx");
+    job.formats = wantDocx ? (formats.includes("pdf") ? ["pdf", "docx"] : ["docx"]) : ["pdf"];
+    if (wantDocx) {
+      job.records.forEach((rec, i) => {
+        const bytes = docxBytes(cleanBody(), laid[i].values);
+        let bin = "";
+        for (let k = 0; k < bytes.length; k += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 0x8000));
+        rec.docx = btoa(bin);
+      });
+    }
+    return job;
+  };
+  const packPages = async (laid, pattern, jobName = null) => {
     const assets = [], seen = new Map();
     const addAsset = (url) => {
       if (!seen.has(url)) { seen.set(url, assets.length); assets.push(url); }
@@ -6155,7 +6178,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   /* Generation driven from outside, with no one at the screen (the server's layout page,
      for the API): data → rows → matched to the variables → laid out → the same job the
      Generate button sends. Problems with the data are thrown as { userError }. */
-  const automate = async ({ data, fileName = null, fields = null, name: jobName = null, maxRecords = 500 } = {}) => {
+  const automate = async ({ data, fileName = null, fields = null, name: jobName = null, maxRecords = 500, formats = ["pdf"] } = {}) => {
     const fail = (userError) => { throw { userError }; };
     let parsed;
     if (data?.kind === "xlsx") {
@@ -6199,7 +6222,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       if (!snap) fail("The document couldn't be laid out.");
       laid.push({ index: i, values, html: snap.html });
     }
-    return packJob(laid, fileName || defaultPatternFor(columns, mapping), jobName);
+    return packJob(laid, fileName || defaultPatternFor(columns, mapping), jobName, Array.isArray(formats) ? formats : ["pdf"]);
   };
   const automateRef = useRef(automate);
   automateRef.current = automate;
@@ -6215,7 +6238,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     };
     try {
       setGenRun({ phase: "pack", done: 0, total: laid.length });
-      const payload = await packJob(laid, genPattern);
+      const payload = await packJob(laid, genPattern, null, gen.docx ? ["pdf", "docx"] : ["pdf"]);
       const n = payload.records.length;
       if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
       setGenRun({ phase: "upload", done: n, total: n });
@@ -6617,7 +6640,7 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
                         onChange={() => setGen((g) => ({ ...g, output: "files" }))} />
                       <FolderArchive size={18} />
                       <span><b>Separate PDF files</b>
-                        <em>{generator ? `${rows.length} PDF${rows.length === 1 ? "" : "s"}, one per row, made in the background; find them under Generated files` : "Sign in to make separate files"}</em></span>
+                        <em>{generator ? `${rows.length} PDF${rows.length === 1 ? "" : "s"}${gen.docx ? " and Word files" : ""}, one per row, made in the background; find them under Generated files` : "Sign in to make separate files"}</em></span>
                     </label>
                     <label className={gen.output === "combined" ? "on" : ""}>
                       <input type="radio" name="kwx-gen-out" checked={gen.output === "combined"}
@@ -6634,6 +6657,10 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
                       <span className="kwx-gen-hint">
                         Use {"${Variable}"} for a value. First file: <b>{rows.length ? fileNameFor(genPattern, recordValues(rows[0], genMapping, builtins), new Set(), `${safeName()} 1`) : ""}</b>
                       </span>
+                      <label className="kwx-gen-docx">
+                        <input type="checkbox" checked={!!gen.docx} onChange={(e) => setGen((g) => ({ ...g, docx: e.target.checked }))} />
+                        Also make Word files (.docx), one beside each PDF
+                      </label>
                     </div>
                   )}
                   <p className="kwx-fill-sub">

@@ -1,6 +1,6 @@
 # Generating PDFs through the API
 
-Send a **template** (a document that uses fields such as `${Client}`) and **data** (one record per PDF). The server fills in each record, lays it out exactly as the editor does, and makes one PDF per record in the background. You then download the PDFs, one by one or as a ZIP. Jobs also appear on the **Generated files** page, under their date.
+Send a **template** (a document that uses fields such as `${Client}`) and **data** (one record per document). The server fills in each record, lays it out exactly as the editor does, and makes one PDF per record in the background, and a Word file (.docx) as well if you ask. You then download the files, one by one or as a ZIP. Jobs also appear on the **Generated files** page, under their date.
 
 ## Signing in
 
@@ -30,7 +30,8 @@ curl -s -X POST https://docs.example.com/api/v1/generations \
       {"Invoice number": "INV-2001", "Client": "Asha Rao & Sons", "Due date": "15 Dec 2026", "Total": "₹10,800.00"},
       {"Invoice number": "INV-2002", "Client": "Bharat Traders",  "Due date": "20 Dec 2026", "Total": "₹8,075.00"}
     ],
-    "fileName": "Invoice ${Invoice number} - ${Client}"
+    "fileName": "Invoice ${Invoice number} - ${Client}",
+    "formats": ["pdf", "docx"]
   }'
 ```
 
@@ -41,7 +42,8 @@ curl -s -X POST https://docs.example.com/api/v1/generations \
   -H "Authorization: Bearer $TOKEN" \
   -F templateId=ab1f0960-3973-421d-8998-49e25bd91616 \
   -F file=@invoices.xlsx \
-  -F 'fileName=Invoice ${Invoice number} - ${Client}'
+  -F 'fileName=Invoice ${Invoice number} - ${Client}' \
+  -F formats=pdf,docx        # optional: a Word file beside each PDF
 ```
 
 - **Excel (.xlsx, .xlsm):** the first row names the columns; each row after it is one PDF. Cells come out as Excel shows them (`₹1,200.00`, `29-Nov-2026`, `12.5%`). The first sheet with data is used, unless you name one with `sheet` (its name, or its number from 1).
@@ -58,6 +60,7 @@ curl -s -X POST https://docs.example.com/api/v1/generations \
 | `file` | **Required for a file upload.** The data file. |
 | `sheet` | Excel only: which sheet to read. |
 | `fileName` | The PDFs' names, with fields: `Invoice ${Invoice number} - ${Client}`. The default is the document's name and its first field. Unsafe characters are removed, and repeats get `(2)`, `(3)`. |
+| `formats` | What to make of each record: `["pdf"]` (the default), `["pdf", "docx"]` for a PDF and a Word file, or `["docx"]` for Word files only. In a file upload, send it as `pdf,docx`. The Word file has the same name as the PDF, ending in `.docx`. |
 | `name` | The job's name, as listed. The default is `<document> (N documents)`. |
 | `fields` | Which column fills a field when the names differ: `{"Client": "Customer name"}`. In a file upload, send it as a JSON string. |
 
@@ -75,7 +78,9 @@ curl -s https://docs.example.com/api/v1/generations/$JOB -H "Authorization: Bear
   "name": "Invoice (2 documents)", "documentName": "Invoice",
   "files": [
     {"index": 0, "name": "Invoice INV-2001 - Asha Rao & Sons.pdf", "size": 40788},
-    {"index": 1, "name": "Invoice INV-2002 - Bharat Traders.pdf", "size": 38912}
+    {"index": 1, "name": "Invoice INV-2001 - Asha Rao & Sons.docx", "size": 29696},
+    {"index": 2, "name": "Invoice INV-2002 - Bharat Traders.pdf", "size": 38912},
+    {"index": 3, "name": "Invoice INV-2002 - Bharat Traders.docx", "size": 29701}
   ],
   "createdAt": "…", "finishedAt": "…", "expiresAt": "…"
 }
@@ -91,11 +96,11 @@ curl -s https://docs.example.com/api/v1/generations/$JOB -H "Authorization: Bear
 
 Check every few seconds. Two rows of a one-page template take a few seconds; 30 rows of a 3-page template about 20 seconds.
 
-## 3. Download the PDFs
+## 3. Download the files
 
 ```bash
 curl -s -o invoices.zip https://docs.example.com/api/v1/generations/$JOB/file     -H "Authorization: Bearer $TOKEN"   # all, as a ZIP
-curl -s -o first.pdf    https://docs.example.com/api/v1/generations/$JOB/files/0  -H "Authorization: Bearer $TOKEN"   # one, by index
+curl -s -o first.pdf    https://docs.example.com/api/v1/generations/$JOB/files/0  -H "Authorization: Bearer $TOKEN"   # one, by index (see files[])
 ```
 
 `DELETE /api/v1/generations/$JOB` deletes the job and its files. `GET /api/v1/generations?workspaceId=…` lists your jobs, newest first.
@@ -110,6 +115,7 @@ Problems with the request itself are refused straight away, with a `code` and a 
 | 400 | `too_many_records` | More than 500 records. |
 | 400 | `data_unsupported` | The file isn't .xlsx, CSV/TSV or JSON (or it's an .xls). |
 | 400 | `data_missing` | A file upload without the `file` part. |
+| 400 | `formats_invalid` | `formats` holds something other than `pdf` and `docx`. |
 | 400 | `fields_invalid` | `fields` isn't a JSON object of field → column. |
 | 404 | `document_not_found` | The template doesn't exist, or you can't see it. |
 | 413 | `data_too_large` | The data is over 10 MB. |

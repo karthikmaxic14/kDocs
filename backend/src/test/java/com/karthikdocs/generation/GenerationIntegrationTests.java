@@ -62,6 +62,9 @@ class GenerationIntegrationTests {
   /** The fake renderer: "FAIL-ME" in the HTML → 500; SLOW-ME → waits a moment. */
   static final HttpServer fakeRenderer;
   static volatile JsonNode lastLayout;
+  /** A pretend .docx: base64 of "PK\u0003\u0004 word file". */
+  static final String FAKE_DOCX = java.util.Base64.getEncoder()
+      .encodeToString("PK\u0003\u0004 word file".getBytes(StandardCharsets.ISO_8859_1));
 
   static {
     try {
@@ -114,6 +117,12 @@ class GenerationIntegrationTests {
                   .put("body", "<p>" + values + " pattern=" + job.path("fileName").asString("-") + " fields=" + job.path("fields")
                       + " template=" + (job.get("content").asString().contains("\"name\"") ? "yes" : "no") + "</p>");
             }
+          }
+          boolean docx = false;
+          for (JsonNode x : job.path("formats")) docx |= x.asString().equals("docx");
+          if (docx) {
+            ok.putArray("formats").add("pdf").add("docx");
+            for (JsonNode rec : recs) ((ObjectNode) rec).put("docx", FAKE_DOCX);
           }
           out = JSON.writeValueAsBytes(res);
         }
@@ -465,6 +474,60 @@ class GenerationIntegrationTests {
     assertThat(multipart(b.token(), Map.of("templateId", doc.toString()), "a.csv", "a\n1\n".getBytes(StandardCharsets.UTF_8)).status())
         .isEqualTo(404);
     assertThat(jdbc.queryForObject("select count(*) from generation_jobs where created_by = ?", Integer.class, b.userId())).isZero();
+  }
+
+  // ── Word files ────────────────────────────────────────────────────
+
+  private static String withFormats(String request, String formats, boolean docx) {
+    ObjectNode req = (ObjectNode) JSON.readTree(request);
+    ArrayNode fs = req.putArray("formats");
+    for (String x : formats.split(",")) fs.add(x);
+    if (docx) for (JsonNode r : req.get("records")) ((ObjectNode) r).put("docx", FAKE_DOCX);
+    return JSON.writeValueAsString(req);
+  }
+
+  @Test
+  void wordFilesAreMadeBesideThePdfs_orInsteadOfThem() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    String path = "/api/v1/documents/" + doc + "/generations";
+    List<String[]> two = List.of(new String[] {"Invoice 1", "<p>one</p>"}, new String[] {"Invoice 2", "<p>two</p>"});
+
+    Res both = call("POST", path, a.token(), withFormats(request("Both", two, List.of(FONT)), "pdf,docx", true));
+    assertThat(both.status()).as(both.raw).isEqualTo(202);
+    JsonNode done = waitFor(a, both.body().get("id").asString());
+    assertThat(done.get("status").asString()).as(done.toString()).isEqualTo("DONE");
+    List<String> names = new ArrayList<>();
+    done.get("files").forEach(x -> names.add(x.get("name").asString()));
+    assertThat(names).containsExactly("Invoice 1.pdf", "Invoice 1.docx", "Invoice 2.pdf", "Invoice 2.docx");
+    Res word = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/files/1", a.token(), null);
+    assertThat(word.response().headers().firstValue("Content-Type").orElse("")).contains("wordprocessingml.document");
+    assertThat(word.raw).startsWith("PK").contains("word file");
+    Res zip = send("GET", "/api/v1/generations/" + done.get("id").asString() + "/file", a.token(), null, false);
+    assertThat(unzip(zip.response().body()).keySet()).containsExactly("Invoice 1.pdf", "Invoice 1.docx", "Invoice 2.pdf", "Invoice 2.docx");
+
+    Res only = call("POST", path, a.token(), withFormats(request("Only Word", two, List.of(FONT)), "docx", true));
+    JsonNode wordOnly = waitFor(a, only.body().get("id").asString());
+    List<String> onlyNames = new ArrayList<>();
+    wordOnly.get("files").forEach(x -> onlyNames.add(x.get("name").asString()));
+    assertThat(onlyNames).containsExactly("Invoice 1.docx", "Invoice 2.docx");
+
+    Res noWord = call("POST", path, a.token(), withFormats(request("X", two, List.of(FONT)), "pdf,docx", false));
+    assertThat(noWord.body().get("code").asString()).isEqualTo("invalid_docx");
+    Res png = call("POST", path, a.token(), withFormats(request("X", two, List.of(FONT)), "png", false));
+    assertThat(png.body().get("code").asString()).isEqualTo("formats_invalid");
+
+    /* Through the API: formats go to the layout page, and its Word files are kept. */
+    Res api = call("POST", "/api/v1/generations", a.token(), "{\"templateId\":\"" + doc + "\",\"records\":[{\"a\":1}],\"formats\":[\"pdf\",\"docx\"]}");
+    assertThat(api.status()).as(api.raw).isEqualTo(202);
+    JsonNode apiDone = waitFor(a, api.body().get("id").asString());
+    assertThat(lastLayout.get("formats").toString()).isEqualTo("[\"pdf\",\"docx\"]");
+    assertThat(apiDone.get("files").get(1).get("name").asString()).isEqualTo("Record 1.docx");
+    Res bad = call("POST", "/api/v1/generations", a.token(), "{\"templateId\":\"" + doc + "\",\"records\":[{\"a\":1}],\"formats\":[\"xlsx\"]}");
+    assertThat(bad.body().get("code").asString()).isEqualTo("formats_invalid");
+    Res form = multipart(a.token(), Map.of("templateId", doc.toString(), "formats", "pdf, docx"), "a.csv", "a\n1\n".getBytes(StandardCharsets.UTF_8));
+    waitFor(a, form.body().get("id").asString());
+    assertThat(lastLayout.get("formats").toString()).isEqualTo("[\"pdf\",\"docx\"]");
   }
 
   // ── limits, failures, restarts, expiry ────────────────────────────

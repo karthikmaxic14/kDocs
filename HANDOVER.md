@@ -407,6 +407,7 @@ Every item below was verified in the running app (headless Edge driven by playwr
     - The result is written as `input.json.gz` and the job continues like a browser one. Checked: the page HTML of 30 Excel rows was identical to what the browser sent.
     - The layout page runs JavaScript: the renderer lets through only GET requests to the app's origin (not `/api/`), and the app's CSP allows only its own scripts.
     - Auth is the normal sign-in token for now; API keys for other systems are not built yet.
+  - **Word files:** `formats: ["pdf", "docx"]` (or `["docx"]`), from the API or the "Also make Word files" box. The editor builds each record's .docx with the Export → Word code (`docxBytes(body, values)`: values filled into the body, headers and footers) and sends it base64 in `records[].docx`; the worker saves it beside the PDF with the same name.
 - **Not built yet:** saved generation "flows" (template + mapping, rerun later), API keys (machine sign-in, per workspace), a completion webhook, scheduled runs at a set time, email delivery.
 - **Layout:** Page setup shows only under the Outline tab, so the Variables list gets the full height.
 - **Gotcha:** this module defines its own `CSS` constant (the stylesheet string), which hides the browser's global `CSS`. Use `window.CSS` for browser CSS APIs.

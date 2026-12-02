@@ -32,6 +32,16 @@ function save(blob, fileName) {
 
 /* Generated files: your generation jobs in this workspace, newest first, grouped by day.
    Jobs run on the server; this page follows the ones still running. */
+/* "30 PDF files", "30 PDF and 30 Word files", "2 Word files": what a job makes, from its files once done. */
+function filesLabel(j) {
+  const files = j.files || [];
+  const word = files.filter((f) => /.docx$/i.test(f.name)).length;
+  const pdf = files.length ? files.length - word : j.total;
+  const n = (k, what) => `${k} ${what} ${k === 1 ? "file" : "files"}`;
+  if (word && pdf) return `${pdf} PDF and ${n(word, "Word")}`;
+  return word ? n(word, "Word") : n(pdf, "PDF");
+}
+
 export default function GeneratedFilesPage() {
   const { active } = useActiveWorkspace();
   const [items, setItems] = useState([]);
@@ -82,7 +92,7 @@ export default function GeneratedFilesPage() {
   const downloadAll = async (j) => {
     setBusy(j.id);
     try {
-      const f = j.total === 1
+      const f = (j.files?.length || 0) === 1
         ? await client.downloadGenerationFile(j.id, 0)
         : await client.downloadFile(`/generations/${encodeURIComponent(j.id)}/file`);
       save(f.blob, f.fileName);
@@ -127,7 +137,7 @@ export default function GeneratedFilesPage() {
         <div style={{ flex: 1, minWidth: 0 }}>
           <p className="kd-docs-crumb">{active.org.name} / {active.ws.name}</p>
           <h1>Generated files</h1>
-          <p className="kd-gen-sub">PDF files made from your data, newest first. They're kept for 30 days.</p>
+          <p className="kd-gen-sub">PDF (and Word) files made from your data, newest first. They're kept for 30 days.</p>
         </div>
         <button type="button" className="kd-bar-btn" onClick={() => load()} disabled={loading}>
           <RefreshCw size={14} className={loading ? "kd-spin" : ""} /> Refresh
@@ -169,7 +179,7 @@ export default function GeneratedFilesPage() {
                       <div className="kd-job-meta">
                         <span>{time(j.createdAt)}</span>
                         <span>from <a href={`#/doc/${j.documentId}`}>{j.documentName || "a document"}</a></span>
-                        {j.total > 0 && <span>{j.total} PDF {j.total === 1 ? "file" : "files"}{j.sizeBytes > 0 && ` · ${bytes(j.sizeBytes)}`}</span>}
+                        {j.total > 0 && <span>{filesLabel(j)}{j.sizeBytes > 0 && ` · ${bytes(j.sizeBytes)}`}</span>}
                       </div>
                       {j.status === "RUNNING" && j.total === 0 && <div className="kd-job-state">Reading the data and laying the documents out…</div>}
                       {j.status === "RUNNING" && j.total > 0 && (
@@ -188,9 +198,9 @@ export default function GeneratedFilesPage() {
                       {j.status === "DONE" && (<>
                         <button type="button" className="kd-mini solid" onClick={() => downloadAll(j)} disabled={busy === j.id}>
                           {busy === j.id ? <Loader size={14} className="kd-spin" /> : <Download size={14} />}
-                          {j.total === 1 ? " Download PDF" : " Download all (ZIP)"}
+                          {j.files?.length === 1 ? ` Download ${/.docx$/i.test(j.files[0].name) ? "Word file" : "PDF"}` : " Download all (ZIP)"}
                         </button>
-                        {j.total > 1 && (
+                        {j.files?.length > 1 && (
                           <button type="button" className="kd-mini" aria-expanded={isOpen} onClick={() => toggle(j.id)}>
                             Files <ChevronDown size={14} style={{ transform: isOpen ? "rotate(180deg)" : "none" }} />
                           </button>
@@ -238,7 +248,7 @@ export default function GeneratedFilesPage() {
             <p>
               {confirmDelete.status === "RUNNING" || confirmDelete.status === "QUEUED"
                 ? "The job stops and nothing is kept."
-                : `Its ${confirmDelete.total} PDF ${confirmDelete.total === 1 ? "file is" : "files are"} deleted from the server. The document itself isn't affected.`}
+                : `Its ${confirmDelete.files?.length || confirmDelete.total} ${(confirmDelete.files?.length || confirmDelete.total) === 1 ? "file is" : "files are"} deleted from the server. The document itself isn't affected.`}
             </p>
             <div className="kd-dialog-foot">
               <button type="button" className="kd-mini" autoFocus onClick={() => setConfirmDelete(null)}>Cancel</button>
