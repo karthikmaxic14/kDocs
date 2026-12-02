@@ -3451,9 +3451,10 @@ const Drop =({ id, open, setOpen, title, children, items, onOpen }) => (
                   (throws when there is none), set(key, string) — e.g. an API adapter;
    - docKey:      the key this document's draft lives under;
    - onSaveState: called with { status: "saving" | "saved" | "failed", at, result, error }.
+   - onNewDocument: if given, the New button calls it instead of clearing this document.
    The draft itself (the JSON string) is passed through untouched. Load happens
    once, when the editor mounts: to open another document, remount it (key={docId}). */
-export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null } = {}) {
+export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null, onNewDocument = null } = {}) {
   const deskRef = useRef(null);
   const editRef = useRef(null);
   const fileRef = useRef(null);
@@ -3462,9 +3463,19 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   const saveTimer = useRef(null);
   /* Latest props in refs: the save/load callbacks keep stable identities. */
   const storeRef = useRef(null);
-  storeRef.current = { storage, docKey, onSaveState };
+  storeRef.current = { storage, docKey, onSaveState, onNewDocument };
   const store = () => storeRef.current.storage || window.storage || null;
   const loadFailed = useRef(false);   // the host storage couldn't load this document: never autosave over it
+  const pendingSave = useRef(null);    // the save waiting on its 1 s timer, if any
+  /* Closing the editor (leaving the page, opening another document) must not
+     drop a save still waiting on its timer: run it now. A layout-effect cleanup
+     runs while the page is still in the DOM, so the draft can still be read. */
+  useLayoutEffect(() => () => {
+    if (saveTimer.current && pendingSave.current) {
+      clearTimeout(saveTimer.current);
+      pendingSave.current();
+    }
+  }, []);
   const bootstrapped = useRef(false);
   const hfActiveRef = useRef(null);
   const headPage = useRef(new Map());   // heading element → 0-based page, from the last layout pass
@@ -3930,21 +3941,23 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
 
   const scheduleSave = useCallback(() => {
     clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(async () => {
+    const save = async () => {
+      saveTimer.current = null;
+      pendingSave.current = null;
       const st = store();
       if (!st || !editRef.current || loadFailed.current) return;
       const { docKey: key, onSaveState: report } = storeRef.current;
+      /* The draft is built now (synchronously), so a save flushed while the
+         editor is closing still reads the page before it goes away. */
+      const draft = JSON.stringify({
+        name, pageSize, margin, ml, mr, iv: IMPORT_VERSION, html: cleanHtml(),
+        hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist,
+        evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, variables: customVars,
+        at: Date.now(),
+      });
       report?.({ status: "saving", at: Date.now() });
       try {
-        const result = await st.set(
-          key,
-          JSON.stringify({
-            name, pageSize, margin, ml, mr, iv: IMPORT_VERSION, html: cleanHtml(),
-            hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist,
-            evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, variables: customVars,
-            at: Date.now(),
-          })
-        );
+        const result = await st.set(key, draft);
         setDirty(false);
         setSaved(new Date());
         report?.({ status: "saved", at: Date.now(), result });
@@ -3954,7 +3967,9 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
         report?.({ status: "failed", at: Date.now(), error });
         if (error?.userMessage) setNote(error.userMessage);
       }
-    }, 1000);
+    };
+    pendingSave.current = save;
+    saveTimer.current = setTimeout(save, 1000);
   }, [name, pageSize, margin, ml, mr, cleanHtml, hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist, evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, customVars]);
 
   const touched = useCallback(() => {
@@ -3989,8 +4004,12 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
             if (d.headerFirstHtml) setHeaderFirstHtml(d.headerFirstHtml);
             if (d.footerFirstHtml) setFooterFirstHtml(d.footerFirstHtml);
             if (typeof d.evenOdd === "boolean") setEvenOdd(d.evenOdd);
-            setPageBorder(d.pageBorder && typeof d.pageBorder === "object" ? d.pageBorder : null);
-            if (Array.isArray(d.variables)) setCustomVars(d.variables.filter((v) => typeof v === "string" && v.trim()).slice(0, 200));
+            /* Values loaded from the draft aren't edits: don't let them trigger a save
+               (that would write a new revision on every open). Only real changes from
+               the starting state reach the effects, so the skip flags are always consumed. */
+            if (d.pageBorder && typeof d.pageBorder === "object") { skipPbSave.current = true; setPageBorder(d.pageBorder); }
+            const loadedVars = Array.isArray(d.variables) ? d.variables.filter((v) => typeof v === "string" && v.trim()).slice(0, 200) : [];
+            if (loadedVars.length) { skipVarsSave.current = true; setCustomVars(loadedVars); }
             if (d.headerEvenHtml) setHeaderEvenHtml(d.headerEvenHtml);
             if (d.footerEvenHtml) setFooterEvenHtml(d.footerEvenHtml);
             if (typeof d.headerDist === "number") setHeaderDist(d.headerDist);
@@ -4023,17 +4042,34 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   }, [measure]);
 
   useEffect(() => { measure(); }, [pageSize, margin, measure]);
-  /* A page-border change is an edit: keep it in the draft. */
-  const pbSeen = useRef(false);
+  /* A page-border change is an edit: keep it in the draft. Compared with the
+     previous value (not a "first run" flag): React runs effects twice on mount in
+     development, and a flag would then save on every open. */
+  const prevPb = useRef(pageBorder);
+  const skipPbSave = useRef(false);     // set when the value comes from a loaded draft
   useEffect(() => {
-    if (!pbSeen.current) { pbSeen.current = true; return; }
+    if (prevPb.current === pageBorder) return;
+    prevPb.current = pageBorder;
+    if (skipPbSave.current) { skipPbSave.current = false; return; }
     setDirty(true);
     scheduleSave();
   }, [pageBorder]); // eslint-disable-line react-hooks/exhaustive-deps
-  /* So is adding or removing a variable in the Variables panel. */
-  const varsSeen = useRef(false);
+  /* Renaming the document in the title box is an edit too: save it. Only typed
+     changes count, not the name a loaded draft sets, so opening a document
+     doesn't write a new revision. */
+  const nameEdited = useRef(false);
   useEffect(() => {
-    if (!varsSeen.current) { varsSeen.current = true; return; }
+    if (!nameEdited.current) return;
+    nameEdited.current = false;
+    scheduleSave();
+  }, [name]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* So is adding or removing a variable in the Variables panel. */
+  const prevVars = useRef(customVars);
+  const skipVarsSave = useRef(false);   // set when the list comes from a loaded draft
+  useEffect(() => {
+    if (prevVars.current === customVars) return;
+    prevVars.current = customVars;
+    if (skipVarsSave.current) { skipVarsSave.current = false; return; }
     setDirty(true);
     scheduleSave();
   }, [customVars]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -5789,6 +5825,8 @@ html,body{margin:0;padding:0;background:#fff}
   }, [pdfView]);
 
   const newDoc = async () => {
+    /* A host with its own documents (the server) makes a new one there; this one is left alone. */
+    if (storeRef.current.onNewDocument) { storeRef.current.onNewDocument(); return; }
     if (dirty && !window.confirm("Start a new document? Unsaved changes will be lost.")) return;
     clearHits();
     if (editRef.current) editRef.current.innerHTML = "<p><br></p>";
@@ -6055,7 +6093,7 @@ html,body{margin:0;padding:0;background:#fff}
           <b>Karthik&nbsp;Docs</b>
         </div>
         <input className="kwx-name" value={name} aria-label="Document name"
-          onChange={(e) => { setName(e.target.value); setDirty(true); }} />
+          onChange={(e) => { nameEdited.current = true; setName(e.target.value); setDirty(true); }} />
         <span className="kwx-state">
           <i className={`kwx-dot${dirty ? " dirty" : ""}`} />
           {dirty ? "Unsaved" : saved ? `Saved ${saved.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Ready"}

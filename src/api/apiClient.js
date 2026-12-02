@@ -145,3 +145,27 @@ export async function logout() {
 
 export const getMe = () => api("/auth/me");
 export const getApiInfo = () => raw("/info", { auth: false });
+
+/** An access token that's good for at least 30 more seconds (refreshing first if needed), or null. */
+export async function getFreshAccessToken({ force = false } = {}) {
+  if (force || !accessToken || (accessExpiresAt && Date.now() > accessExpiresAt - 30_000)) {
+    await refreshSession().catch(() => false);
+  }
+  return accessToken;
+}
+
+/* ── documents ── (drafts themselves load and save through ApiStorageAdapter) */
+const q = (params) => {
+  const s = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") s.set(k, v); });
+  const t = s.toString();
+  return t ? `?${t}` : "";
+};
+export const listDocuments = (workspaceId, { query, page = 0, size = 30 } = {}) =>
+  api(`/workspaces/${encodeURIComponent(workspaceId)}/documents${q({ q: query, page, size })}`);
+export const createDocument = (workspaceId, name) =>
+  api(`/workspaces/${encodeURIComponent(workspaceId)}/documents`, { method: "POST", body: { name } });
+export const getDocument = (id) => api(`/documents/${encodeURIComponent(id)}`);
+export const renameDocument = (id, name) => api(`/documents/${encodeURIComponent(id)}`, { method: "PATCH", body: { name } });
+export const duplicateDocument = (id) => api(`/documents/${encodeURIComponent(id)}/duplicate`, { method: "POST" });
+export const deleteDocument = (id) => api(`/documents/${encodeURIComponent(id)}`, { method: "DELETE" });

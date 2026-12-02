@@ -138,6 +138,67 @@ function fakeServer({ content = null, revision = 0 } = {}) {
   a.dispose();
 }
 
+/* ── API adapter: expired token, keep my version, restore the local copy ── */
+{
+  const srv = fakeServer({ content: JSON.parse(draft("<p>Base</p>")), revision: 4 });
+  const tokens = [];
+  let fresh = "old-token";
+  const realFetch = srv.fetch;
+  srv.fetch = async (url, init) => (init.headers.Authorization === "Bearer old-token"
+    ? { ok: false, status: 401, json: async () => ({}) } : realFetch(url, init));
+  const a = new ApiStorageAdapter({ documentId: "d1", fetchImpl: srv.fetch, recoveryStorage: memStore(),
+    getAccessToken: async ({ force } = {}) => { if (force) fresh = "new-token"; tokens.push(fresh); return fresh; } });
+  const got = await a.get("d1");
+  checks["api: an expired access token is refreshed once and the request retried"] =
+    JSON.parse(got.value).html === "<p>Base</p>" && tokens.join(",") === "old-token,new-token";
+}
+{
+  const srv = fakeServer({ content: JSON.parse(draft("<p>Base</p>")), revision: 1 });
+  const rec = memStore();
+  const a = new ApiStorageAdapter({ documentId: "d1", fetchImpl: srv.fetch, recoveryStorage: rec });
+  await a.get("d1");
+  srv.doc = { revision: 2, content: JSON.parse(draft("<p>Theirs</p>")) };
+  try { await a.set("d1", draft("<p>Mine</p>")); } catch { /* conflict */ }
+  const kept = await a.keepMine();
+  checks["api: 'keep my version' saves the kept copy over the latest revision"] =
+    kept === true && srv.doc.content.html === "<p>Mine</p>" && srv.doc.revision === 3 && a.readRecovery() === null && a.conflict === null;
+  await a.set("d1", draft("<p>Mine, later</p>"));
+  checks["api: saving carries on normally after 'keep my version'"] = srv.doc.revision === 4 && srv.doc.content.html === "<p>Mine, later</p>";
+}
+{
+  const srv = fakeServer({ content: JSON.parse(draft("<p>Server copy</p>")), revision: 7 });
+  const rec = memStore();
+  rec.setItem("kwx-recovery-d1", JSON.stringify({ value: draft("<p>Unsaved on this device</p>"), at: 1, baseRevision: 7 }));
+  const a = new ApiStorageAdapter({ documentId: "d1", fetchImpl: srv.fetch, recoveryStorage: rec, restoreLocalCopy: true });
+  const got = await a.get("d1");
+  await a.set("d1", got.value);
+  checks["api: restoring the copy kept on this device loads it, then saves it normally"] =
+    JSON.parse(got.value).html === "<p>Unsaved on this device</p>" && srv.doc.content.html === "<p>Unsaved on this device</p>"
+    && srv.doc.revision === 8 && a.readRecovery() === null;
+
+  const srv2 = fakeServer({ content: JSON.parse(draft("<p>Changed since</p>")), revision: 9 });
+  const rec2 = memStore();
+  rec2.setItem("kwx-recovery-d1", JSON.stringify({ value: draft("<p>Old local copy</p>"), at: 1, baseRevision: 7 }));
+  const b = new ApiStorageAdapter({ documentId: "d1", fetchImpl: srv2.fetch, recoveryStorage: rec2, restoreLocalCopy: true });
+  const got2 = await b.get("d1");
+  let c2 = null;
+  try { await b.set("d1", got2.value); } catch (e) { c2 = e; }
+  checks["api: a restored copy older than the server conflicts instead of overwriting"] =
+    c2?.code === "conflict" && srv2.doc.content.html === "<p>Changed since</p>";
+}
+
+{
+  /* A copy left on this device by an earlier session must survive this session's own saves. */
+  const srv = fakeServer({ content: JSON.parse(draft("<p>Server</p>")), revision: 3 });
+  const rec = memStore();
+  rec.setItem("kwx-recovery-d1", JSON.stringify({ value: draft("<p>From last time</p>"), at: 1, baseRevision: 3 }));
+  const a = new ApiStorageAdapter({ documentId: "d1", fetchImpl: srv.fetch, recoveryStorage: rec });
+  await a.get("d1");
+  await a.set("d1", draft("<p>Edited now</p>"));
+  checks["api: a copy left by an earlier session isn't cleared by this session's saves"] =
+    JSON.parse(a.readRecovery()?.value || "{}").html === "<p>From last time</p>";
+}
+
 let ok = true;
 for (const [k, v] of Object.entries(checks)) {
   console.log(v ? "PASS" : "FAIL", k);

@@ -158,17 +158,30 @@ The editor takes three optional props. With none, it behaves exactly as before: 
 | `storage` | An object shaped like `window.storage`: `get(key)` returns `{ value }` or throws; `set(key, string)` saves. |
 | `docKey` | The key this document's draft is stored under. |
 | `onSaveState` | Called with `{ status: "saving" \| "saved" \| "failed", at, result, error }`. |
+| `onNewDocument` | If given, the editor's **New** button calls it instead of clearing the current document. The app uses it to create a new server document. |
 
+- **Leaving never drops a save.** A save still waiting on its 1-second timer runs immediately when the editor unmounts. The draft is built synchronously in a layout-effect cleanup, while the page is still in the DOM.
+- **Opening never saves.** Values set while loading a draft (page border, variable list, name) don't count as edits.
+  - The change effects compare with the previous value rather than using a "first run" flag, because React runs effects twice on mount in development and a flag would then save on every open.
+  - The title box saves only when the user types in it.
 - **Loading happens once, when the editor mounts.** To open another document, remount it: `<WordDocumentEditor key={docId} docKey={docId} storage={adapter} />`.
 - **Load errors:** if `get` throws an error with `notFound: true`, the editor starts fresh. Any other load error from a host storage stops autosaving, so the sample text can never be saved over a real document.
 - **Save errors** carrying a `userMessage` show it in the editor's status note.
 - **Adapters** live in `src/storage/`:
   - `LocalStorageAdapter`: today's behaviour. A full browser store gives a "quota" error with a message for the user.
-  - `ApiStorageAdapter`: built for the planned endpoints, `GET /api/v1/documents/{id}` returning `{ revision, content }` and `PUT /api/v1/documents/{id}/content` with `If-Match`. It keeps one save in flight, collapses queued edits to the newest draft, and moves the revision on only after the server confirms. A 409/412 stops all further saves. Failed drafts are kept as `kwx-recovery-{id}` in localStorage, offline saves retry with backoff, and `onStatus` reports saving / saved / offline / conflict / failed.
+  - `ApiStorageAdapter`: for `GET /api/v1/documents/{id}` (`{ revision, content }`) and `PUT /api/v1/documents/{id}/content` with `If-Match`.
+    - **Saving:** one save in flight; queued edits collapse to the newest draft; the revision moves on only after the server confirms. A 409/412 stops all further saves.
+    - **Tokens:** on a 401 it refreshes the access token and retries once.
+    - **The device copy (`kwx-recovery-{id}` in localStorage):** failed drafts are kept there. A session clears only a copy it wrote or restored itself, never one left by an earlier session.
+    - **Offline:** saves retry with backoff.
+    - **Status reports (`onStatus`):** saving, saved, offline, conflict, failed.
+    - **`keepMine()`:** after a conflict, saves the kept copy on top of the latest revision.
+    - **`restoreLocalCopy: true`:** loads the device copy at the revision it was based on, so it conflicts rather than overwrites if the server moved on.
+    - **`busy`:** true while a save is pending.
   - `createDocumentStorage({ mode })` chooses between the two.
-- **Backend:** see §3.7. The editor isn't connected to it yet.
+- **Backend:** see §3.7. The app's document pages use it (§3.6).
 
-### 3.6 App shell: sign-in around the editor
+### 3.6 App shell: sign-in, documents and the editor
 
 `src/main.jsx` renders `src/App.jsx`, not the editor directly. The editor file is unchanged.
 
@@ -186,7 +199,30 @@ The editor takes three optional props. With none, it behaves exactly as before: 
   - in local mode, a note that documents stay in this browser.
 - **Product name:** set in `src/appInfo.js`.
 - **Dev proxy:** `vite.config.js` proxies `/api` to the backend (default `http://localhost:8090`; override with `VITE_API_PROXY`), so the browser sees one origin.
-- **Not connected yet:** the editor still saves locally. The workspace picker becomes meaningful when documents move to the server (Milestone 4).
+- **Routes:** in `src/router.js`, as hash URLs, so any static host works without rewrites: `#/` is the documents list and `#/doc/<id>` is the editor.
+- **`src/workspace/ActiveWorkspace.jsx`:** the workspace picked in the account bar, shared by the bar and the pages. Changing it goes to that workspace's documents.
+- **`src/pages/DocumentsPage.jsx` (Milestone 5):** the workspace's documents.
+  - Newest first, with search as you type and "show more".
+  - New, open, rename in place, duplicate, and delete with confirmation.
+  - Viewers can't create, rename or delete.
+  - It refreshes when the `kd:document-saved` window event fires, because a document's last save can finish just after you've left it.
+- **`src/pages/DocumentEditorPage.jsx` (Milestone 5):** one server document. The unchanged editor runs with an `ApiStorageAdapter` (`key={id:mount}` remounts it).
+  - **Document bar:** back to Documents, plus a save pill: Saved, Saving…, "Offline: will save when back online", "Not saved: changed elsewhere", Not saved, View only.
+  - **Conflict banner:** **Reload latest** remounts on the server copy; your copy stays on the device and is offered again. **Keep my version** calls `adapter.keepMine()`.
+  - **Restore banner:** offered when an earlier session left unsaved changes on this device. **Restore** remounts with `restoreLocalCopy`; **Discard** deletes the copy.
+  - **Viewers:** a storage that refuses saves, plus a notice.
+  - **Leaving:** a `beforeunload` warning while a save is pending.
+  - **New:** the editor's New button creates a server document.
+- **Tested end to end in a browser:**
+  - sign up; create, type, and save;
+  - Back less than 1 second after typing still saves;
+  - rename (title box and list), duplicate, delete;
+  - conflict resolved both ways;
+  - offline, then saving by itself;
+  - restore after a reload;
+  - New making a new document.
+
+  Viewer read-only mode isn't covered by the browser test yet: there's no invite UI to make a viewer.
 
 ### 3.7 Backend (`backend/`)
 
@@ -197,7 +233,7 @@ The editor takes three optional props. With none, it behaves exactly as before: 
   - saves are revision-checked (`If-Match`): a stale save gets 409 `revision_conflict` with `currentRevision`, never an overwrite;
   - an automatic version snapshot at most every 10 minutes, plus named ones on request.
 
-  The editor's `ApiStorageAdapter` was run against the real API (load, save, stale-tab conflict). The editor isn't wired to it in the app yet: that's Milestone 5.
+  The app's document pages (Milestone 5, §3.6) load and save through it.
 - **Tenant model:**
   - organizations → workspaces, with memberships and roles;
   - `PermissionService` decides all access: non-members get 404, too low a role gets 403;

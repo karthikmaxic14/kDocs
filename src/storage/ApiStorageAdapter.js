@@ -26,6 +26,7 @@ export class ApiStorageAdapter {
     recoveryStorage = globalThis.localStorage,
     onStatus = null,
     retryDelays = [2000, 5000, 10000, 30000],
+    restoreLocalCopy = false,
   } = {}) {
     if (!documentId) throw new Error("ApiStorageAdapter needs a documentId");
     this.documentId = documentId;
@@ -42,7 +43,12 @@ export class ApiStorageAdapter {
     this.conflict = null;        // the conflict error, once one happened
     this.retryTimer = null;
     this.retryIndex = 0;
+    this.restoreLocalCopy = restoreLocalCopy;   // load the copy kept on this device instead (see get)
+    this.ownsRecovery = false;                  // did this session write (or restore) the copy kept on this device?
   }
+
+  /** True while a save is waiting or in flight: leaving now could lose it. */
+  get busy() { return this.inflight || this.latest !== null; }
 
   get recoveryKey() { return `kwx-recovery-${this.documentId}`; }
 
@@ -53,14 +59,14 @@ export class ApiStorageAdapter {
   }
   clearRecovery() { try { this.recovery?.removeItem(this.recoveryKey); } catch { /* storage unavailable */ } }
   #keepRecovery(value) {
-    try { this.recovery?.setItem(this.recoveryKey, JSON.stringify({ value, at: Date.now(), baseRevision: this.revision })); }
+    try { this.recovery?.setItem(this.recoveryKey, JSON.stringify({ value, at: Date.now(), baseRevision: this.revision })); this.ownsRecovery = true; }
     catch { /* nowhere to keep it — the editor still holds the document */ }
   }
   #status(status, extra = {}) { this.onStatus?.({ status, revision: this.revision, ...extra }); }
 
-  async #request(method, path, { body, headers = {} } = {}) {
+  async #request(method, path, { body, headers = {} } = {}, isRetry = false) {
     if (!this.fetch) throw new StorageError("offline", "No network access in this environment.");
-    const token = await this.getAccessToken();
+    const token = await this.getAccessToken(isRetry ? { force: true } : {});
     let res;
     try {
       res = await this.fetch(`${this.baseUrl}${path}`, {
@@ -78,21 +84,51 @@ export class ApiStorageAdapter {
       throw new StorageError("offline", "You're offline. Your changes are kept on this device and will save when you're back online.", { cause: e });
     }
     if (res.ok) return res.status === 204 ? null : res.json();
+    /* An access token can expire mid-session: get a fresh one and try once more. */
+    if (res.status === 401 && !isRetry) return this.#request(method, path, { body, headers }, true);
     if (res.status === 409 || res.status === 412)
-      throw new StorageError("conflict", "This document was saved somewhere else since you opened it, so your edits weren't saved over it. They're kept on this device; reload to see the other changes.", { status: res.status });
+      throw new StorageError("conflict", "This document was saved somewhere else since you opened it, so your edits weren't saved over it. They're kept on this device.", { status: res.status });
     if (res.status === 401)
       throw new StorageError("unauthorized", "Your session has expired. Sign in again; your changes are kept on this device.", { status: 401 });
-    if (res.status === 403 || res.status === 404)
-      throw new StorageError("forbidden", "You don't have access to this document, or it no longer exists.", { status: res.status });
+    if (res.status === 403)
+      throw new StorageError("forbidden", "You can view this document but not change it, so your edits aren't saved.", { status: 403 });
+    if (res.status === 404)
+      throw new StorageError("forbidden", "This document no longer exists, or you no longer have access to it.", { status: 404 });
+    if (res.status === 413)
+      throw new StorageError("tooLarge", "This document is too large to save. Large pictures make documents big: try smaller ones.", { status: 413 });
     throw new StorageError("server", "The server couldn't save your changes. They're kept on this device; try again shortly.", { status: res.status });
   }
 
-  /* Load: the editor calls get(key) once, on mount. */
+  /* Load: the editor calls get(key) once, on mount. With restoreLocalCopy, the
+     draft kept on this device is loaded instead, based on the revision it was
+     edited from: if the server has moved on since, its first save conflicts
+     rather than overwriting those changes. */
   async get(key) {
     const doc = await this.#request("GET", `/documents/${encodeURIComponent(this.documentId)}`);
     this.revision = doc?.revision ?? null;
+    if (this.restoreLocalCopy) {
+      const rec = this.readRecovery();
+      if (rec) {
+        this.restoreLocalCopy = false;
+        this.ownsRecovery = true;      // restored: this session now carries it, and clears it once saved
+        if (rec.baseRevision !== null && rec.baseRevision !== undefined) this.revision = rec.baseRevision;
+        return { key, value: rec.value };
+      }
+    }
     if (!doc || doc.content === null || doc.content === undefined) throw new StorageError("notFound");
     return { key, value: typeof doc.content === "string" ? doc.content : JSON.stringify(doc.content) };
+  }
+
+  /* After a conflict, "keep my version": take the copy kept on this device and
+     save it on top of the latest revision, deliberately replacing the other changes. */
+  async keepMine() {
+    const rec = this.readRecovery();
+    if (!rec) return false;
+    const doc = await this.#request("GET", `/documents/${encodeURIComponent(this.documentId)}`);
+    this.revision = doc?.revision ?? this.revision;
+    this.conflict = null;
+    await this.set(this.documentId, rec.value);
+    return true;
   }
 
   /* Save: resolves once this draft, or a newer one that replaced it, is on the server. */
@@ -125,7 +161,9 @@ export class ApiStorageAdapter {
       });
       if (res && res.revision !== undefined) this.revision = res.revision;
       this.retryIndex = 0;
-      if (this.latest === null) this.clearRecovery();
+      /* Clear only a copy this session wrote or restored: a copy left by an earlier
+         session (not yet offered or restored) must survive this session's saves. */
+      if (this.latest === null && this.ownsRecovery) { this.clearRecovery(); this.ownsRecovery = false; }
       this.#status("saved", { savedAt: res?.savedAt });
       waiters.forEach((w) => w.resolve(res));
     } catch (error) {
