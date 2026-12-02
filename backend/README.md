@@ -1,0 +1,145 @@
+# Karthik Docs API
+
+The backend for Karthik Docs: Java 21, Spring Boot 4.2, PostgreSQL 18, Flyway, built with Maven. It's a modular monolith: each feature area gets its own package under `com.karthikdocs`.
+
+**Status:** Milestones 1–3 done: foundation, authentication, and organizations and workspaces. Documents come next.
+
+## Run it
+
+**Without Docker** (embedded PostgreSQL from bundled binaries):
+
+```bash
+mvn spring-boot:test-run
+```
+
+- The API runs at http://localhost:8090 and PostgreSQL on port 5433.
+- Data is kept in `backend/.local/postgres` between runs.
+- The launcher lives in the test sources, so it never ships in the jar.
+- Stop it with Ctrl+C in the same terminal. Killing only the Maven process leaves the app and PostgreSQL running.
+
+**With Docker:**
+
+```bash
+docker compose up -d
+mvn spring-boot:run
+```
+
+The API then runs at http://localhost:8080. It reads `DB_URL`, `DB_USERNAME` and `DB_PASSWORD`, falling back to the local defaults in `application.yml`, which match `docker-compose.yml`. Set `SERVER_PORT` to use another port.
+
+## Test it
+
+```bash
+mvn test
+```
+
+The integration tests boot the whole app against a real embedded PostgreSQL (no Docker needed), with 18 tests in all.
+
+`ApplicationIntegrationTests` checks that:
+- Flyway applies the migrations;
+- `/actuator/health` (and `/readiness`) report UP;
+- `/api/v1/info` answers;
+- errors use the API's problem-details format;
+- the OpenAPI document is served.
+
+`AuthIntegrationTests` covers registration, login, every bad-token case, refresh rotation, reuse detection, logout, rate limiting and CORS.
+
+`TenantIntegrationTests` covers:
+- registration building a whole tenant in one transaction, with nothing left behind on failure;
+- other tenants' data answering 404;
+- role checks;
+- the database refusing cross-tenant memberships;
+- unique slugs.
+
+There are 27 tests in all.
+
+## Endpoints so far
+
+| Path | What |
+|---|---|
+| `GET /actuator/health` | Health; `/liveness` and `/readiness` probes too |
+| `GET /api/v1/info` | `{ name, apiVersion, version }`: lets the editor detect a server |
+| `GET /v3/api-docs`, `/swagger-ui.html` | OpenAPI description and browser UI |
+| `POST /api/v1/auth/register` | `{ firstName, lastName, email, password, organizationName? }` → 201 `{ user, organization, workspace }`. Email is case-insensitive and unique; password 10–64 characters. One transaction creates the user, an organization they own (default name "<first name>'s organization") and a "General" workspace they administer. |
+| `POST /api/v1/auth/login` | `{ email, password }` → `{ accessToken, tokenType, expiresIn, expiresAt, user }`, plus the refresh cookie |
+| `POST /api/v1/auth/refresh` | Cookie + `X-Requested-With` header → a new access token and a new refresh cookie |
+| `POST /api/v1/auth/logout` | Cookie + `X-Requested-With` header → 204; ends the session and clears the cookie |
+| `GET /api/v1/auth/me` | `Authorization: Bearer …` → `{ user, organizations: [{ id, name, slug, role, workspaces: [{ id, name, role, … }] }] }` |
+| `GET /api/v1/organizations` | Your organizations, with your role in each |
+| `POST /api/v1/organizations` | `{ name }` → 201. You become its OWNER, and a "General" workspace is created. |
+| `GET /api/v1/organizations/{id}` | One organization (members only) |
+| `PATCH /api/v1/organizations/{id}` | `{ name }`: OWNER / ORG_ADMIN. The slug doesn't change. |
+| `GET /api/v1/organizations/{id}/members` | Members and their roles (members only) |
+| `GET /api/v1/organizations/{id}/workspaces` | Workspaces you can see: all of them for OWNER / ORG_ADMIN, your memberships otherwise |
+| `POST /api/v1/organizations/{id}/workspaces` | `{ name }` → 201: OWNER / ORG_ADMIN. The creator becomes WORKSPACE_ADMIN. |
+| `GET /api/v1/workspaces/{id}` | One workspace, with your effective role |
+| `PATCH /api/v1/workspaces/{id}` | `{ name }`: WORKSPACE_ADMIN |
+| `GET /api/v1/workspaces/{id}/members` | Workspace members (anyone with access) |
+
+Every other route needs a valid access token. Without one you get 401, even for routes that don't exist.
+
+## Tenants and permissions
+
+- **Structure:** an organization owns workspaces. Users join both through memberships.
+- **Roles:**
+  - organization: `OWNER` ⊇ `ORG_ADMIN` ⊇ `ORG_MEMBER`;
+  - workspace: `WORKSPACE_ADMIN` ⊇ `EDITOR` ⊇ `VIEWER`.
+  - OWNER and ORG_ADMIN act as WORKSPACE_ADMIN in every workspace of their organization.
+- **One place decides access:** `PermissionService`, always using the user id from the verified token, never ids the browser sends about itself.
+  - No access → **404** (`organization_not_found` / `workspace_not_found`), so existence isn't revealed.
+  - Access but too low a role → **403** (`forbidden`).
+- **Database guarantees:** composite foreign keys keep a workspace membership inside one organization. The workspace must belong to it, and the user must be a member of it. Even a bug can't create a cross-tenant membership.
+- **Disabled accounts:** they lose access immediately (`CurrentUser` checks the account on every call), not only when their token expires.
+- **Not yet:** inviting people, changing roles, removing members. For now, tests add members directly in the database.
+
+## Authentication
+
+- **Access token:**
+  - an HS256 JWT valid for 15 minutes, signed with `APP_JWT_SECRET` (32+ bytes);
+  - claims are `sub` (user id), `email`, `iss` = `karthik-docs`, `iat`, `exp` and `jti`;
+  - roles are deliberately left out: they're looked up per request.
+  - The app keeps it in memory and sends it as `Authorization: Bearer …`.
+  - If `APP_JWT_SECRET` isn't set, a random key is used for that run (with a warning), so sign-ins end on restart. Always set it outside local development.
+- **Refresh token:**
+  - 256 random bits, stored only as a SHA-256 hash;
+  - it lives in the `kd_refresh` cookie: `HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`, 14 days.
+  - **Every refresh rotates it.** Presenting an already-used token means it was copied, so the whole sign-in session (token family) is revoked and the user must sign in again.
+  - Logout revokes the session.
+  - The app must send one refresh at a time (for example, one tab refreshes and the others wait). Two simultaneous refreshes with the same token count as reuse.
+- **CSRF:** access tokens are never sent automatically, so they're not exposed. The cookie endpoints are protected by `SameSite=Strict` plus a required `X-Requested-With` header: a cross-site page can't send that header, and a cross-origin script would need to pass CORS first.
+- **CORS:** only the origins in `APP_CORS_ORIGINS` are allowed (default `http://localhost:5173`), with credentials. Never `*`.
+- **Passwords:** BCrypt, stored as `{bcrypt}…` so the algorithm can change later. Unknown emails take as long as wrong passwords and get the same answer.
+- **Rate limits** (in memory, per API instance; `app.auth.rate-limit.*`):
+
+  | What | Limit | Window |
+  |---|---|---|
+  | Login, per IP | 20 | 5 minutes |
+  | Login, per email | 5 | 5 minutes |
+  | Register, per IP | 10 | 1 hour |
+  | Refresh, per IP | 60 | 5 minutes |
+
+  Over the limit you get 429 with `code: rate_limited` and a `Retry-After` header. With several API instances, move this to a shared store.
+
+### Not yet: needed before public sign-up
+
+- Email verification, and abuse protection on registration.
+- An absolute cap on session length. Today each refresh extends the session by another 14 days.
+- Cleanup of expired refresh-token rows.
+- Forwarded-header support, so rate limits see the real client IP behind a proxy.
+
+## Error format
+
+Every error is RFC 9457 problem details (`application/problem+json`): `type`, `title`, `status`, `detail` and `instance`, plus:
+- `code`: stable and machine-readable, e.g. `not_found`, `validation_failed`, `internal_error`;
+- `timestamp`;
+- `errors`: field → message, for validation failures only.
+
+Throw `ApiException(status, code, message)` for deliberate errors. Unexpected exceptions are logged and answered without internal details.
+
+## Database
+
+- **Schema:** Flyway owns it (`src/main/resources/db/migration`). Hibernate only validates against it (`ddl-auto: validate`).
+- **Migrations so far:**
+  - `V1__baseline.sql`;
+  - `V2__users_and_refresh_tokens.sql`;
+  - `V3__organizations_and_workspaces.sql`.
+- **Still to come**, with the milestone that uses them: documents, versions and audit logs, with document persistence.

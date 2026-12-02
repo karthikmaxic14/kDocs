@@ -1,0 +1,22 @@
+# Local PostgreSQL for the API (needs Docker). Matches the defaults in application.yml.
+#   docker compose up -d        then   mvn spring-boot:run
+# The password is for local development only.
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: karthik_docs
+      POSTGRES_USER: karthik
+      POSTGRES_PASSWORD: local-dev-password
+    ports:
+      - "5432:5432"
+    volumes:
+      - karthik-docs-pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U karthik -d karthik_docs"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  karthik-docs-pg:
