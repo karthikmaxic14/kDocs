@@ -1,6 +1,6 @@
 # Karthik Docs on one server: HTTPS proxy → app (editor + API) → PostgreSQL, plus nightly backups.
 #   cp .env.example .env   # fill it in
-#   docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+#   docker compose -p karthik-docs -f docker-compose.prod.yml --env-file .env up -d --build
 # Only the proxy is reachable from outside; the app and database stay on the internal network.
 
 services:

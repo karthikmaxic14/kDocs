@@ -15,8 +15,10 @@ You need a Linux server with Docker and Docker Compose, and a DNS name pointing 
 git clone <your repository> karthik-docs && cd karthik-docs/deploy
 cp .env.example .env
 # Fill in .env: APP_DOMAIN, POSTGRES_PASSWORD, APP_JWT_SECRET (see §2)
-docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+docker compose -p karthik-docs -f docker-compose.prod.yml --env-file .env up -d --build
 ```
+
+**Always pass `-p karthik-docs`** (the project name), as every command here does. Without it, Compose names the project after the folder (`deploy`), can't see the running containers, and `up` would start a second, empty copy beside them.
 
 What starts:
 
@@ -31,7 +33,7 @@ On first start the app creates the database schema itself (Flyway migrations). O
 
 **Check it's healthy:**
 ```bash
-docker compose -f docker-compose.prod.yml ps                  # app should be "healthy"
+docker compose -p karthik-docs -f docker-compose.prod.yml ps                  # app should be "healthy"
 curl -s https://APP_DOMAIN/actuator/health/readiness           # {"status":"UP"}
 ```
 
@@ -72,11 +74,11 @@ Keep `.env` out of Git (it's ignored) and readable only by the deploy user: `chm
 
 ```bash
 cd karthik-docs && git pull
-cd deploy && APP_VERSION=$(git rev-parse --short HEAD) docker compose -f docker-compose.prod.yml --env-file .env up -d --build app
+cd deploy && APP_VERSION=$(git rev-parse --short HEAD) docker compose -p karthik-docs -f docker-compose.prod.yml --env-file .env up -d --build app
 ```
 
 - **Database changes apply themselves.** On start the app runs any new Flyway migrations (`backend/src/main/resources/db/migration/V*.sql`) before serving. They are forward-only, and each one runs in a transaction.
-- **Back up first** when a release contains a new migration: `docker compose -f docker-compose.prod.yml exec backup sh /scripts/backup.sh`.
+- **Back up first** when a release contains a new migration: `docker compose -p karthik-docs -f docker-compose.prod.yml exec backup sh /scripts/backup.sh`.
 - **Saves aren't cut off mid-way:** the app finishes in-flight requests before stopping (graceful shutdown, 20 s).
 - **The editor refreshes itself:** browsers pick up the new editor on their next page load (`index.html` is never cached; the versioned files under `/assets` are cached for a year).
 
@@ -85,12 +87,12 @@ cd deploy && APP_VERSION=$(git rev-parse --short HEAD) docker compose -f docker-
 Tag every deployed image (`APP_VERSION`), so a rollback is just the previous tag:
 
 ```bash
-APP_VERSION=<previous tag> docker compose -f docker-compose.prod.yml --env-file .env up -d app
+APP_VERSION=<previous tag> docker compose -p karthik-docs -f docker-compose.prod.yml --env-file .env up -d app
 ```
 
 - **If the release didn't change the database**, that's all.
 - **If it ran a migration**, the old version may not match the new schema. The app checks the schema on start and refuses to run against one it doesn't know. Then:
-  1. stop the app: `docker compose … stop app`;
+  1. stop the app: `docker compose -p karthik-docs … stop app`;
   2. restore the backup taken before the upgrade (§5);
   3. start the previous tag.
 
@@ -105,16 +107,16 @@ APP_VERSION=<previous tag> docker compose -f docker-compose.prod.yml --env-file 
 **Restore** (replaces the database's contents):
 ```bash
 cd deploy
-docker compose -f docker-compose.prod.yml stop app
-docker compose -f docker-compose.prod.yml run --rm --entrypoint sh backup \
+docker compose -p karthik-docs -f docker-compose.prod.yml stop app
+docker compose -p karthik-docs -f docker-compose.prod.yml run --rm --entrypoint sh backup \
   /scripts/restore.sh /backups/karthik_docs-20261129-020000.dump
-docker compose -f docker-compose.prod.yml start app
+docker compose -p karthik-docs -f docker-compose.prod.yml start app
 ```
 
 **Try a restore regularly.** Restore into a scratch database and compare row counts:
 ```bash
-docker compose -f docker-compose.prod.yml exec db createdb -U "$POSTGRES_USER" restore_check
-docker compose -f docker-compose.prod.yml run --rm -e PGDATABASE=restore_check --entrypoint sh backup \
+docker compose -p karthik-docs -f docker-compose.prod.yml exec db createdb -U "$POSTGRES_USER" restore_check
+docker compose -p karthik-docs -f docker-compose.prod.yml run --rm -e PGDATABASE=restore_check --entrypoint sh backup \
   /scripts/restore.sh /backups/<latest>.dump
 ```
 
@@ -129,7 +131,7 @@ PGHOST=… PGUSER=… PGPASSWORD=… PGDATABASE=karthik_docs ./deploy/backup/bac
   - `GET /actuator/health/liveness`: the process is alive.
   - `GET /actuator/health/readiness`: ready, which means the database is reachable too. The Docker health check uses it.
   - Details are hidden in production.
-- **Logs:** one JSON object per line (Elastic Common Schema) on stdout: `docker compose … logs -f app`. Each line of a request carries its `requestId`.
+- **Logs:** one JSON object per line (Elastic Common Schema) on stdout: `docker compose -p karthik-docs … logs -f app`. Each line of a request carries its `requestId`.
 - **Request ids:**
   - every response has an `X-Request-Id` header;
   - every API error body has `requestId`;
