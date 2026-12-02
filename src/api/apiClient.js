@@ -169,3 +169,30 @@ export const getDocument = (id) => api(`/documents/${encodeURIComponent(id)}`);
 export const renameDocument = (id, name) => api(`/documents/${encodeURIComponent(id)}`, { method: "PATCH", body: { name } });
 export const duplicateDocument = (id) => api(`/documents/${encodeURIComponent(id)}/duplicate`, { method: "POST" });
 export const deleteDocument = (id) => api(`/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+/* Generating PDF files from a document and rows of data: start a run, follow it, download the result. */
+export const startGeneration = (documentId, payload) =>
+  api(`/documents/${encodeURIComponent(documentId)}/generations`, { method: "POST", body: payload });
+export const getGeneration = (runId) => api(`/generations/${encodeURIComponent(runId)}`);
+export const cancelGeneration = (runId) => api(`/generations/${encodeURIComponent(runId)}`, { method: "DELETE" });
+
+/** A binary download as the signed-in user → { blob, fileName }. Refreshes once on an expired token. */
+export async function downloadFile(path) {
+  const get = () => fetch(API_BASE + path, {
+    credentials: "same-origin",
+    headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+  }).catch(() => { throw new ApiError(0, { detail: "Can't reach the server. Check your connection and try again." }); });
+  let res = await get();
+  if (res.status === 401 && await refreshSession().catch(() => false)) res = await get();
+  if (!res.ok) {
+    let problem = {};
+    try { problem = await res.json(); } catch { /* not JSON */ }
+    throw new ApiError(res.status, problem);
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const plain = /filename="?([^";]+)"?/i.exec(cd);
+  const fileName = star ? decodeURIComponent(star[1]) : plain ? plain[1] : "download";
+  return { blob: await res.blob(), fileName };
+}
+export const downloadGeneration = (runId) => downloadFile(`/generations/${encodeURIComponent(runId)}/file`);

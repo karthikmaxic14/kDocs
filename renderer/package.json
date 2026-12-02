@@ -1,0 +1,17 @@
+{
+  "name": "karthik-docs-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HTML → PDF with headless Chromium, for generated documents. Internal service.",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.47.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

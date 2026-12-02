@@ -72,3 +72,9 @@ app:
     max-content-bytes: 20971520
     # A save takes an automatic version snapshot when the newest one is this old.
     checkpoint-interval: 10m
+  generation:
+    # The internal PDF renderer (renderer/). Docker Compose sets http://renderer:3100.
+    renderer-url: ${APP_GENERATION_RENDERER_URL:http://localhost:3100}
+    # PDFs rendered at once; match the renderer's CONCURRENCY.
+    concurrency: ${APP_GENERATION_CONCURRENCY:2}
+    max-records: 500

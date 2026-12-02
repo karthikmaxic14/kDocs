@@ -67,6 +67,17 @@ public class DocumentService {
   /** The tenant keys of a live document, before any access check. */
   private record DocRef(UUID id, UUID organizationId, UUID workspaceId) {}
 
+  /** A document the caller may use, for features built on documents (generation): its keys, name and the caller's role. */
+  public record DocumentAccess(UUID id, UUID organizationId, UUID workspaceId, String name, WorkspaceRole role) {}
+
+  /** The document, if the caller has at least {@code min} on it; else 404 (no access) or 403 (role too low). */
+  @Transactional(readOnly = true)
+  public DocumentAccess requireAccess(UUID userId, UUID documentId, WorkspaceRole min) {
+    Access a = access(userId, documentId, min);
+    String name = jdbc.queryForObject("select name from documents where id = ?", String.class, a.doc().id());
+    return new DocumentAccess(a.doc().id(), a.doc().organizationId(), a.doc().workspaceId(), name, a.role());
+  }
+
   /** The document and the caller's role, at least {@code min}; else 404 (no access) or 403 (role too low). */
   private record Access(DocRef doc, WorkspaceRole role) {}
 

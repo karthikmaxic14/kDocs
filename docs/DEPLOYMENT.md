@@ -4,7 +4,8 @@ Karthik Docs runs as **one application** that serves both the editor (the built 
 
 ```
 browser ──HTTPS──▶ Caddy (proxy) ──▶ app :8080 (editor + /api) ──▶ PostgreSQL
-                                                         nightly ──▶ backups/
+                                              │          nightly ──▶ backups/
+                                              └──▶ renderer :3100 (HTML → PDF, headless Chromium)
 ```
 
 ## 1. First deployment (one server, Docker Compose)
@@ -28,6 +29,8 @@ What starts:
 | `app` | The Karthik Docs image (`Dockerfile`), running the `prod` profile | No |
 | `db` | PostgreSQL 18; data in the `db-data` volume | No |
 | `backup` | A nightly `pg_dump` into `deploy/backups/` | No |
+| `renderer` | Headless Chromium that turns laid-out pages into PDF files, for **Generate from data → Separate PDF files** (`renderer/`) | No |
+| `renderer` | Headless Chromium that turns laid-out pages into PDF files (**Generate from data**); `renderer/` | No |
 
 On first start the app creates the database schema itself (Flyway migrations). Open `https://APP_DOMAIN`, choose **Create an account**, and you're the owner of the first organization.
 
@@ -65,10 +68,25 @@ The `prod` profile takes everything from environment variables and **has no defa
 | `APP_CORS_ORIGINS` | no | Only if the editor is also served from another origin. Same-origin needs nothing. Never `*`. |
 | `APP_AUTH_COOKIE_SECURE` | no | Default `true`. Set `false` only for a plain-HTTP test deployment (see §1). |
 | `DB_POOL_SIZE` | no | Database connections (default 10) |
+| `APP_GENERATION_RENDERER_URL` | no | The PDF renderer. Compose sets `http://renderer:3100`. |
+| `RENDERER_CONCURRENCY` | no | (Compose) PDFs rendered at once, default 2. Each needs about 150–250 MB in the renderer. |
+| `RENDERER_MEMORY` | no | (Compose) the renderer's memory limit, default `1g` |
+| `RENDERER_CONCURRENCY` | no | PDFs made at once (default 2). Each needs roughly 100–200 MB in the renderer. |
+| `RENDERER_MEMORY` | no | The renderer container's memory limit (default `1g`) |
 | `APP_STATIC_DIR` | set by the image | Where the built editor is (`file:/app/public/`) |
 | `SERVER_PORT` | no | Default 8080 |
 
 Keep `.env` out of Git (it's ignored) and readable only by the deploy user: `chmod 600 deploy/.env`.
+
+### Generating PDF files from data
+
+**Generate from data** (Variables panel) turns a template and an Excel / CSV / JSON file into one PDF per row, downloaded as a ZIP.
+- **The editor** lays every row out in the browser (the same layout as its preview) and sends the finished pages, with fonts and pictures inline, to `POST /api/v1/documents/{id}/generations`.
+- **The app** checks access (any role that can view the document), runs the job in the background, and keeps the ZIP for 30 minutes (or until downloaded). Each run is audited as `document.generated`.
+- **The renderer** prints each document to PDF. JavaScript is off, every network request is refused, and each PDF gets a fresh browser context, so user-supplied HTML can't reach anything.
+- **If the renderer is down,** the editor shows "The PDF service isn't running"; everything else keeps working.
+- **Limits:** 500 documents per run, 100 MB of pages per run, 2 runs per person at once (`app.generation.*`).
+- **Check it:** `docker compose -p karthik-docs -f docker-compose.prod.yml logs -f renderer`: one JSON line per PDF.
 
 ## 3. Upgrading
 
@@ -167,7 +185,40 @@ Before opening sign-up to the public (not built yet):
 - [ ] Rotate `APP_JWT_SECRET` and the database password if they were ever shared.
 - [ ] Pictures are stored inside documents (20 MB per document). Watch database size; moving pictures to object storage is planned.
 
-## 8. Without Docker
+## 8. The PDF renderer (generating files from data)
+
+**What it does:** "Generate from data" with **Separate PDF files** works like this:
+1. The browser lays every row's document out, with the same layout as the preview.
+2. It sends the pages to `POST /api/v1/documents/{id}/generations`, with fonts and pictures inlined once.
+3. The app sends each document to the `renderer` and gets a PDF back.
+4. The person downloads one ZIP.
+
+**Runs:** the app keeps runs in memory and deletes the result file after downloading, or after 30 minutes. A restart drops runs in progress, and the person simply starts again.
+
+**Security:** the HTML comes from users, so for each PDF the renderer:
+- turns JavaScript off;
+- refuses every network request;
+- uses a fresh browser context.
+
+Never publish its port. The app also accepts only inline (`data:`) fonts and pictures.
+
+**Sizing:**
+- **Image:** about 600 MB (Chromium plus fonts).
+- **Memory:** about 150–250 MB per PDF in flight (`RENDERER_CONCURRENCY`, default 2).
+- **Speed:** 30 one-page documents take about 20–30 s.
+
+**Fonts:**
+- Calibri and Cambria are sent with the page, so they match exactly.
+- Arial, Times New Roman and Courier New use Liberation fonts, which have the same widths.
+- Other fonts the server doesn't have fall back to Noto or DejaVu, and lines may wrap differently from the editor.
+
+**Check it:**
+```bash
+docker compose -p karthik-docs -f docker-compose.prod.yml logs --tail 20 renderer   # "PDF renderer listening on 3100"
+```
+If the renderer is down, the app still works, and a separate-files run reports "The PDF service isn't running".
+
+## 9. Without Docker
 
 The jar runs anywhere with Java 21:
 ```bash
@@ -178,9 +229,9 @@ APP_JWT_SECRET=… APP_STATIC_DIR=file:/path/to/dist/ java -jar target/karthik-d
 ```
 Put an HTTPS proxy (Caddy, nginx) in front of it, exactly as above.
 
-## 9. Continuous integration
+## 10. Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 - **editor:** build plus `npm run verify`;
 - **API:** `mvn verify`, all integration tests against an embedded PostgreSQL;
-- **image:** builds the production image once both pass.
+- **images:** builds the production image and the renderer image once both pass.

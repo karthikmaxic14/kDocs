@@ -13,8 +13,10 @@ import {
   Superscript, Subscript, Paintbrush, CaseSensitive, ListTree, UnfoldVertical,
   BetweenHorizontalStart, BetweenHorizontalEnd, BetweenVerticalStart, BetweenVerticalEnd,
   TableCellsMerge, TableCellsSplit, PaintBucket, AlignVerticalJustifyStart, AlignVerticalJustifyCenter,
-  AlignVerticalJustifyEnd, Grid3x3, FileDown, Printer, Eye, Radical, Sigma,
+  AlignVerticalJustifyEnd, Grid3x3, FileDown, Printer, Eye, Radical, Sigma, Sheet, Files, FileSpreadsheet, FolderArchive,
 } from "lucide-react";
+import { parseRecords, recordsFromTable, autoMatch, recordValues, checkRecords, recordLabel, csvTemplate, fileNameFor, MAX_RECORDS } from "./generate/records.js";
+import { readXlsx } from "./generate/xlsx.js";
 
 /* ══════════════════════════════════════════════════════════════════════
    PART 1 — DOCX WRITER
@@ -2613,6 +2615,81 @@ const CSS = `
 .kwx-fill-row input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
 .kwx-pv-filled{padding:2px 8px;border-radius:999px;background:rgba(46,158,91,.18);color:#bfe9cf;font-size:11.5px;font-weight:600;white-space:nowrap}
 @media (max-width:640px){.kwx-pv-filled{display:none}}
+.kwx-linkbtn{border:0;background:none;padding:0;font:inherit;color:var(--accent);font-weight:600;cursor:pointer}
+.kwx-linkbtn:hover{text-decoration:underline}
+.kwx-menu-sep{height:1px;margin:4px 2px;background:var(--line)}
+/* Generate from data */
+.kwx-dlg.kwx-gen{width:min(820px,100%);display:flex;flex-direction:column}
+.kwx-gen h3{display:flex;align-items:center;gap:8px}
+.kwx-gen .kwx-dlg-body{flex:1;min-height:0;overflow:auto;padding-bottom:10px}
+.kwx-gen code{font:11px ui-monospace,"Cascadia Mono",Consolas,monospace}
+.kwx-gen-steps{display:flex;gap:4px;margin:0;padding:10px 18px 0;list-style:none}
+.kwx-gen-steps button{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px 0 6px;border:0;border-radius:999px;background:none;
+ font:inherit;font-size:12.5px;font-weight:600;color:var(--ink-2);cursor:pointer}
+.kwx-gen-steps button:hover:not(:disabled){background:var(--chrome)}
+.kwx-gen-steps button:disabled{color:var(--ink-3);cursor:default}
+.kwx-gen-steps button.on{background:#eaf0fc;color:var(--accent)}
+.kwx-gen-n{width:20px;height:20px;border-radius:50%;display:inline-grid;place-items:center;font-size:11px;background:var(--chrome);color:var(--ink-2)}
+.kwx-gen-steps button.on .kwx-gen-n{background:var(--accent);color:#fff}
+.kwx-gen-tools{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.kwx-gen-text{display:block;width:100%;box-sizing:border-box;height:min(38vh,300px);resize:vertical;border:1px solid var(--line-2);border-radius:8px;padding:9px 10px;
+ font:12px/1.5 ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--ink);background:#fff;tab-size:16;white-space:pre;overflow:auto}
+.kwx-gen-text:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
+.kwx-gen-status{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin:8px 0 0;font-size:12.5px;color:var(--ink-2)}
+.kwx-gen-status svg{color:#2e9e5b}
+.kwx-gen-status.bad{color:#a6461c}
+.kwx-gen-warn{color:#a6461c}
+.kwx-gen-map{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.kwx-gen-mh,.kwx-gen-mr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) minmax(0,1fr);gap:12px;align-items:center;padding:8px 12px}
+.kwx-gen-mh{background:var(--chrome);font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
+.kwx-gen-mr+.kwx-gen-mr{border-top:1px solid var(--line)}
+.kwx-gen-src{display:flex;flex-direction:column;gap:6px;min-width:0}
+.kwx-gen-src select,.kwx-gen-src input{width:100%;height:30px;box-sizing:border-box;border:1px solid var(--line-2);border-radius:7px;padding:0 8px;font:inherit;font-size:12.5px;color:var(--ink);background:#fff}
+.kwx-gen-src select.warn{border-color:#e0b27a;background:#fffaf2}
+.kwx-gen-src input:focus,.kwx-gen-src select:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
+.kwx-gen-sample{font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kwx-gen-sample.empty{color:var(--ink-3);font-style:italic}
+.kwx-gen-table{max-height:min(46vh,380px);overflow:auto;border:1px solid var(--line);border-radius:8px}
+.kwx-gen-table table{border-collapse:collapse;width:100%;font-size:12.5px}
+.kwx-gen-table th{position:sticky;top:0;z-index:1;background:var(--chrome);text-align:left;font-weight:600;font-size:11.5px;color:var(--ink-2);
+ padding:7px 10px;white-space:nowrap;border-bottom:1px solid var(--line)}
+.kwx-gen-table td{padding:5px 10px;border-top:1px solid var(--line);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.kwx-gen-table tbody tr:first-child td{border-top:0}
+.kwx-gen-table td.n{color:var(--ink-3);width:1%}
+.kwx-gen-table td.miss{color:#a6461c;font:11px ui-monospace,"Cascadia Mono",Consolas,monospace;background:#fff7ed}
+.kwx-gen-table td.act{width:1%;padding:2px 6px}
+.kwx-gen-table tr.incomplete td.n{color:#a6461c;font-weight:600}
+.kwx-gen-file{display:flex;align-items:center;gap:10px;padding:14px;border:1px solid var(--line-2);border-radius:8px;background:var(--chrome)}
+.kwx-gen-file svg{color:#1d7044;flex:none}
+.kwx-gen-fname{font-weight:600;font-size:13px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.kwx-gen-sheetname{margin-left:auto;font-size:12.5px;color:var(--ink-2)}
+.kwx-dlg label.kwx-gen-sheet{margin-left:auto;flex-direction:row;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-2)}
+.kwx-gen-sheet select{min-width:140px}
+.kwx-gen-error{margin:0 0 10px;padding:9px 12px;border-radius:8px;background:#fdf0ef;border:1px solid #f6d3cf;color:#8f2a22;font-size:12.5px}
+.kwx-gen-out{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+.kwx-dlg .kwx-gen-out label{flex-direction:row;align-items:flex-start;gap:10px;padding:11px 12px;border:1px solid var(--line-2);border-radius:9px;cursor:pointer;background:#fff}
+.kwx-dlg .kwx-gen-out label.on{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent) inset}
+.kwx-dlg .kwx-gen-out label[aria-disabled="true"]{opacity:.6;cursor:default}
+.kwx-gen-out input{margin:2px 0 0;accent-color:var(--accent)}
+.kwx-gen-out svg{flex:none;color:var(--ink-2);margin-top:1px}
+.kwx-gen-out span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.kwx-gen-out b{font-size:13px;color:var(--ink)}
+.kwx-gen-out em{font-style:normal;font-size:12px;color:var(--ink-2)}
+.kwx-gen-names{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:6px 10px;margin-bottom:12px}
+.kwx-gen-names label{font-size:12.5px;font-weight:600;color:var(--ink-2)}
+.kwx-gen-names input{height:30px;border:1px solid var(--line-2);border-radius:7px;padding:0 9px;font:12.5px ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--ink)}
+.kwx-gen-names input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
+.kwx-gen-hint{grid-column:2;font-size:12px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kwx-gen-hint b{color:var(--ink-2);font-weight:600}
+p.kwx-gen-hint{margin:0 0 6px}
+@media (max-width:640px){.kwx-gen-out{grid-template-columns:1fr}.kwx-gen-names{grid-template-columns:1fr}.kwx-gen-hint{grid-column:1}}
+.kwx-gen-run{z-index:160}
+.kwx-gen-runt{margin:2px 0 10px;font-size:13px;color:var(--ink)}
+.kwx-gen-bar{height:6px;border-radius:999px;background:var(--chrome);overflow:hidden;margin-bottom:8px}
+.kwx-gen-bar span{display:block;height:100%;background:var(--accent);transition:width .15s}
+.kwx .kwx-btn.kwx-var-gen{width:100%;justify-content:center;margin:2px 0 8px}
+.kwx-pv-jump{max-width:220px}
+@media (max-width:640px){.kwx-gen-mh{display:none}.kwx-gen-mr{grid-template-columns:1fr;gap:6px}.kwx-pv-jump{display:none}}
 /* Paragraph dialog */
 .kwx-scrim{position:fixed;inset:0;z-index:150;display:grid;place-items:center;background:rgba(16,24,40,.32);padding:16px;animation:kwx-in .12s ease-out}
 .kwx-dlg{width:min(460px,100%);max-height:calc(100vh - 32px);overflow:auto;background:#fff;border-radius:12px;box-shadow:var(--shadow-lg);border:1px solid var(--line)}
@@ -3383,6 +3460,68 @@ function substituteVariables(root, values) {
   return changed;
 }
 
+/* ── Print documents ──
+   A PDF is the preview's page copies on pages of exactly the document's size.
+   The browser's print path (Save as PDF) and the server's renderer use the same parts. */
+const printCss = (w, h) => `@page{size:${(w / 96).toFixed(3)}in ${(h / 96).toFixed(3)}in;margin:0}
+html,body{margin:0;padding:0;background:#fff}
+.kwx{display:block;height:auto;min-height:0;overflow:visible;background:#fff}
+.kwx-sheet{break-after:page}.kwx-sheet:last-child{break-after:auto}
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}`;
+const sheetsHtml = (pages, w, h) => pages.map((p) => `<div class="kwx-sheet" style="width:${w}px;height:${h}px">${p}</div>`).join("");
+
+/* A data: URL the server accepts: type/subtype, optional params, base64, URL-safe payload. */
+const DATA_URL_RE = /data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*(?:;base64)?,[A-Za-z0-9+/=%._~!$&*,;:@-]+/g;
+/** Large data: URLs (pictures) → kd-asset:N, so a picture used in every document is sent once. */
+const shareDataUrls = (html, addAsset) => html.replace(DATA_URL_RE, (m) => (m.length >= 256 ? addAsset(m) : m));
+
+const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => {
+    const type = (blob.type || "").split(";")[0].trim() || "application/octet-stream";
+    resolve(`data:${/^[\w.+-]+\/[\w.+-]+$/.test(type) ? type : "application/octet-stream"};base64,${String(r.result).split(",")[1] || ""}`);
+  };
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+const inlinedFiles = new Map();      // same-origin URL → data: URL (fonts don't change while the page is open)
+
+/**
+ * The <head> of a print document for the server's renderer: the app's styles with
+ * every font they load inlined (the renderer has no network), the editor's styles
+ * and the page setup. Fonts become kd-asset:N through addAsset.
+ */
+async function printHead(w, h, addAsset) {
+  const parts = [];
+  for (const n of document.querySelectorAll('head style, head link[rel="stylesheet"]')) {
+    if (n.tagName === "STYLE") parts.push({ css: n.textContent || "", base: document.baseURI });
+    else {
+      try { parts.push({ css: await (await fetch(n.href)).text(), base: n.href }); } catch { /* skip an unreachable sheet */ }
+    }
+  }
+  const URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+  const out = [];
+  for (const { css, base } of parts) {
+    const urls = new Map();
+    for (const m of css.matchAll(URL_RE)) {
+      const u = m[2].trim();
+      if (/^(data:|#)/i.test(u) || urls.has(u)) continue;
+      let abs;
+      try { abs = new URL(u, base); } catch { continue; }
+      if (abs.origin !== location.origin) continue;          // only our own files; the renderer blocks the rest
+      if (!inlinedFiles.has(abs.href)) {
+        try {
+          const res = await fetch(abs.href);
+          if (res.ok) inlinedFiles.set(abs.href, await blobToDataUrl(await res.blob()));
+        } catch { /* leave it: the renderer falls back to its own fonts */ }
+      }
+      if (inlinedFiles.has(abs.href)) urls.set(u, addAsset(inlinedFiles.get(abs.href)));
+    }
+    out.push(`<style>${css.replace(URL_RE, (all, q, u) => (urls.has(u.trim()) ? `url(${urls.get(u.trim())})` : all))}</style>`);
+  }
+  return `${out.join("")}<style>${CSS}</style><style>${printCss(w, h)}</style>`;
+}
+
 /* Tint every ${…} in the page and in headers/footers. Text runs are joined per
    paragraph, so a variable split across differently formatted runs (as Word
    often saves them) is still found; a token never spans two paragraphs.
@@ -3454,7 +3593,7 @@ const Drop =({ id, open, setOpen, title, children, items, onOpen }) => (
    - onNewDocument: if given, the New button calls it instead of clearing this document.
    The draft itself (the JSON string) is passed through untouched. Load happens
    once, when the editor mounts: to open another document, remount it (key={docId}). */
-export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null, onNewDocument = null } = {}) {
+export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null, onNewDocument = null, generator = null } = {}) {
   const deskRef = useRef(null);
   const editRef = useRef(null);
   const fileRef = useRef(null);
@@ -3928,12 +4067,20 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     });
   }, []);
 
+  /* While the preview or a generation run has values filled into the live page
+     (text node → its original text), anything that leaves the editor must read
+     the original: a save that fires mid-run must never store a filled-in copy. */
+  const fillRef = useRef(null);
   /* innerHTML with search highlights stripped — the only form that leaves the editor. */
   const cleanHtml = useCallback(() => {
     const src = editRef.current;
     if (!src) return "";
     const d = document.createElement("div");
+    const filled = fillRef.current;
+    const now = filled ? new Map() : null;
+    filled?.forEach((orig, node) => { now.set(node, node.data); node.data = orig; });
     d.innerHTML = src.innerHTML;
+    now?.forEach((data, node) => { node.data = data; });
     d.querySelectorAll("mark.kwx-hit").forEach((m) => m.replaceWith(document.createTextNode(m.textContent)));
     d.querySelectorAll("[id^='kwx-h-']").forEach((h) => h.removeAttribute("id"));
     return d.innerHTML;
@@ -5730,18 +5877,24 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   const requestPreview = () => {
     setMenu(false);
     setPop(null);
-    const names = [...new Set([...bodyVars.keys(), ...hfVars.keys()])];
+    const names = templateVarNames();
     if (!names.length) { openPdfPreview(null); return; }
-    const builtin = {
-      "Current date": fmtDate(new Date()),
-      "Current time": new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      "Document name": name || "",
-    };
-    const order = (n) => (n in builtin ? 1 : 0);
-    names.sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+    const builtin = builtinValues();
     const values = {};
     names.forEach((n) => { values[n] = fillValues[n] ?? builtin[n] ?? ""; });
     setFillDlg({ names, values });
+  };
+  /* The built-ins' values right now (the same for every document of a run). */
+  const builtinValues = () => ({
+    "Current date": fmtDate(new Date()),
+    "Current time": new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    "Document name": name || "",
+  });
+  /* Every variable the document uses (body, headers, footers): its own first, then built-ins. */
+  const templateVarNames = () => {
+    const names = [...new Set([...bodyVars.keys(), ...hfVars.keys()])];
+    const isBuiltin = (n) => (BUILTIN_VARS.some((b) => b.name === n) ? 1 : 0);
+    return names.sort((a, b) => isBuiltin(a) - isBuiltin(b) || a.localeCompare(b));
   };
   const previewWithValues = (values) => {
     setFillDlg(null);
@@ -5752,29 +5905,34 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
   /* Wait until React has re-rendered the page sheets after a layout change. */
   const nextFrames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-  const openPdfPreview = async (values = null) => {
-    setMenu(false);
-    setPop(null);
-    clearPicture();
+  const safeName = () => (name || "document").replace(/[^\w\-. ]+/g, "").trim() || "document";
+  /* One read-only copy of the laid-out pages, filled with values: an HTML string per page. */
+  const snapshotPages = async (values) => {
     const src = pagesRef.current;
-    if (!src) return;
+    if (!src) return null;
     /* Fill the variables in the live page for a moment, so the layout (line and
        page breaks) is computed with the real values; snapshot; then put every
        text node back exactly as it was. The document itself never changes. */
     const filled = values && Object.values(values).some((v) => String(v ?? "").trim() !== "");
     let originals = null;
-    if (filled) {
-      originals = substituteVariables(editRef.current, values);
-      measure();
-      await nextFrames();
+    let pageCount, c;
+    try {
+      if (filled) {
+        originals = substituteVariables(editRef.current, values);
+        fillRef.current = originals;       // saves meanwhile read the original text
+        measure();
+        await nextFrames();
+      }
+      pageCount = src.querySelectorAll(":scope > .kwx-page").length || pages;
+      c = src.cloneNode(true);
+    } finally {
+      if (originals) {
+        originals.forEach((data, node) => { node.data = data; });
+        fillRef.current = null;
+        measure();
+      }
     }
-    const pageCount = src.querySelectorAll(":scope > .kwx-page").length || pages;
-    const c = src.cloneNode(true);
-    if (originals) {
-      originals.forEach((data, node) => { node.data = data; });
-      measure();
-      substituteVariables(c, values);      // headers and footers in the snapshot
-    }
+    if (originals) substituteVariables(c, values);      // headers and footers in the snapshot
     c.querySelectorAll(".kwx-guide, .kwx-pn, .kwx-gap, .kwx-pic, .kwx-hf-label, .kwx-hf-tools").forEach((e) => e.remove());
     c.querySelectorAll("mark.kwx-hit").forEach((m) => m.replaceWith(document.createTextNode(m.textContent)));
     c.querySelectorAll("[contenteditable]").forEach((e) => e.removeAttribute("contenteditable"));
@@ -5784,8 +5942,175 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     const fullH = pageCount * ph + (pageCount - 1) * GAP;
     const html = Array.from({ length: pageCount }, (_, i) =>
       `<div class="kwx-pages" style="top:${-i * stride}px;width:${pw}px;height:${fullH}px">${inner}</div>`);
-    const safe = (name || "document").replace(/[^\w\-. ]+/g, "").trim() || "document";
-    setPdfView({ html, w: pw, h: ph, name: safe, filled: !!filled });
+    return { html, filled: !!filled };
+  };
+  const openPdfPreview = async (values = null) => {
+    setMenu(false);
+    setPop(null);
+    clearPicture();
+    const snap = await snapshotPages(values);
+    if (!snap) return;
+    setPdfView({ html: snap.html, w: pw, h: ph, name: safeName(), filled: snap.filled });
+  };
+
+  /* ── Generate from data ──
+     One document per row of data: an Excel workbook, pasted cells, CSV or JSON.
+     Each row is filled in and laid out exactly as the filled preview does it. Then either
+     - separate PDF files (signed in): the laid-out pages go to the server, which prints
+       each one to its own PDF and sends them back as a ZIP; or
+     - one combined PDF: all of them open together in the preview, each on a new page.
+     The data itself is never saved with the document. */
+  const [gen, setGen] = useState({
+    open: false, step: "data", text: "", fileName: "", sheets: null, sheet: 0, fileError: null, mapping: {},
+    output: generator ? "files" : "combined", pattern: null, error: null,
+  });
+  const [genRun, setGenRun] = useState(null);                 // { phase, done, total } while generating
+  const genCancel = useRef(false);
+  const genFileRef = useRef(null);
+  const genVars = useMemo(() => (gen.open ? templateVarNames() : []), [gen.open, bodyVars, hfVars]); // eslint-disable-line react-hooks/exhaustive-deps
+  const genData = useMemo(
+    () => (gen.sheets ? recordsFromTable(gen.sheets[gen.sheet]?.rows || []) : parseRecords(gen.text)),
+    [gen.text, gen.sheets, gen.sheet]);
+  const genMapping = useMemo(
+    () => autoMatch(genVars, genData.columns || [], BUILTIN_VARS.map((b) => b.name), gen.mapping),
+    [genVars, genData, gen.mapping]);
+  /* File names: the document's name and the variable filled from the leftmost used column, e.g. "Invoice - ${Client}". */
+  const genDefaultPattern = useMemo(() => {
+    const cols = genData.columns || [];
+    let best = null, at = Infinity;
+    Object.entries(genMapping).forEach(([v, m]) => {
+      const i = m.kind === "column" ? cols.indexOf(m.column) : -1;
+      if (i >= 0 && i < at) { at = i; best = v; }
+    });
+    return best ? `${safeName()} - ${varToken(best)}` : safeName();
+  }, [genData, genMapping, name]); // eslint-disable-line react-hooks/exhaustive-deps
+  const genPattern = gen.pattern ?? genDefaultPattern;
+  const openGenerate = () => {
+    setMenu(false);
+    setPop(null);
+    setFillDlg(null);
+    setPdfView(null);
+    setGen((g) => ({ ...g, open: true, error: null, step: g.text.trim() || g.sheets ? g.step : "data" }));
+  };
+  const setGenMap = (v, m) => setGen((g) => ({ ...g, mapping: { ...g.mapping, [v]: m } }));
+  const loadGenFile = async (file) => {
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) { setGen((g) => ({ ...g, fileError: "That file is over 10 MB." })); return; }
+    if (/\.xls$/i.test(file.name)) {
+      setGen((g) => ({ ...g, fileError: "Older Excel files (.xls) can't be read. Save the sheet as .xlsx or CSV, or paste the cells." }));
+      return;
+    }
+    if (/\.xls[xm]$/i.test(file.name)) {
+      const r = readXlsx(new Uint8Array(await file.arrayBuffer()));
+      if (r.error) { setGen((g) => ({ ...g, fileError: r.error })); return; }
+      /* The first sheet with a header row and at least one record. */
+      const first = Math.max(0, r.sheets.findIndex((s) => s.rows.filter((row) => row.some((c) => String(c).trim())).length >= 2));
+      setGen((g) => ({ ...g, sheets: r.sheets, sheet: first, fileName: file.name, text: "", fileError: null }));
+      return;
+    }
+    const text = await file.text();
+    setGen((g) => ({ ...g, text, sheets: null, fileName: file.name, fileError: null }));
+  };
+  const downloadGenTemplate = () => {
+    const vars = genVars.filter((v) => !BUILTIN_VARS.some((b) => b.name === v));
+    const blob = new Blob(["﻿" + csvTemplate(vars.length ? vars : genVars)], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${safeName()} - data.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  /* Fill, lay out and snapshot each chosen row in turn → [{ label, index, values, html: page HTML[] }], or null if cancelled. */
+  const layoutRecords = async (indices) => {
+    const rows = genData.rows || [];
+    const mapping = genMapping;
+    const builtins = builtinValues();
+    setGen((g) => ({ ...g, open: false, error: null }));
+    clearPicture();
+    genCancel.current = false;
+    const out = [];
+    for (let k = 0; k < indices.length; k++) {
+      if (genCancel.current) break;
+      setGenRun({ phase: "layout", done: k, total: indices.length });
+      const i = indices[k];
+      const values = recordValues(rows[i], mapping, builtins);
+      const snap = await snapshotPages(values);
+      if (!snap) break;
+      out.push({ label: recordLabel(rows[i], mapping, i, genData.columns), index: i, values, html: snap.html });
+    }
+    if (genCancel.current || out.length < indices.length) {
+      setGenRun(null);
+      setNote("Generation cancelled.");
+      setGen((g) => ({ ...g, open: true }));
+      return null;
+    }
+    return out;
+  };
+  /* One combined PDF: every record in the preview, one after another. */
+  const generateRecords = async (indices) => {
+    const laid = await layoutRecords(indices);
+    if (!laid) return;
+    setGenRun(null);
+    const html = [], records = [];
+    laid.forEach((r) => { records.push({ label: r.label, index: r.index, start: html.length, count: r.html.length }); html.push(...r.html); });
+    const n = records.length;
+    setPdfView({
+      html, w: pw, h: ph, filled: true, records,
+      name: n === 1 ? `${safeName()} - ${records[0].label}`.replace(/[^\w\-. ]+/g, "").trim() : `${safeName()} (${n} documents)`,
+    });
+  };
+  /* Separate PDF files, made on the server: lay every record out here, send the pages
+     (fonts and pictures once, shared), follow the run, download the ZIP. */
+  const generateFiles = async (indices) => {
+    const laid = await layoutRecords(indices);
+    if (!laid) return;
+    const fail = (message) => {
+      setGenRun(null);
+      setGen((g) => ({ ...g, open: true, step: "review", error: message }));
+    };
+    let runId = null;
+    try {
+      setGenRun({ phase: "pack", done: 0, total: laid.length });
+      const assets = [], seen = new Map();
+      const addAsset = (url) => {
+        if (!seen.has(url)) { seen.set(url, assets.length); assets.push(url); }
+        return `kd-asset:${seen.get(url)}`;
+      };
+      const head = await printHead(pw, ph, addAsset);
+      const taken = new Set();
+      const records = laid.map((r) => ({
+        fileName: fileNameFor(genPattern, r.values, taken, `${safeName()} ${r.index + 1}`),
+        body: shareDataUrls(`<div class="kwx">${sheetsHtml(r.html, pw, ph)}</div>`, addAsset),
+      }));
+      const n = records.length;
+      if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
+      const run = await generator.start({ name: `${safeName()} (${n} ${n === 1 ? "document" : "documents"})`, width: pw, height: ph, head, assets, records });
+      runId = run.id;
+      for (let st = run; ; ) {
+        if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
+        setGenRun({ phase: "pdf", done: st.done, total: st.total });
+        if (st.status === "FAILED") { fail(st.error || "The PDF files couldn't be made."); return; }
+        if (st.status === "DONE") break;
+        await new Promise((r) => setTimeout(r, 700));
+        st = await generator.status(runId);
+      }
+      setGenRun({ phase: "download", done: n, total: n });
+      const { blob, fileName } = await generator.download(runId);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      generator.cancel(runId).catch(() => {});      // downloaded: don't keep the file on the server
+      setGenRun(null);
+      setNote(n === 1 ? `Downloaded ${fileName}.` : `Downloaded ${fileName}: ${n} PDF files.`);
+    } catch (e) {
+      if (runId) generator.cancel(runId).catch(() => {});
+      if (e?.cancelled) { setGenRun(null); setNote("Generation cancelled."); setGen((g) => ({ ...g, open: true })); return; }
+      fail(e?.message || "The PDF files couldn't be made.");
+    }
   };
   const savePdf = async () => {
     if (!pdfView) return;
@@ -5796,15 +6121,10 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     const d = f.contentDocument;
     /* The app's own styles (fonts included) plus the editor's, then print-only page setup. */
     const heads = Array.from(document.querySelectorAll('head style, head link[rel="stylesheet"]')).map((n) => n.outerHTML).join("");
-    const sheets = pdfView.html.map((h) => `<div class="kwx-sheet" style="width:${pdfView.w}px;height:${pdfView.h}px">${h}</div>`).join("");
     d.open();
     d.write(`<!doctype html><html><head><meta charset="utf-8"><title>${pdfView.name}</title>${heads}<style>${CSS}</style>
-<style>@page{size:${(pdfView.w / 96).toFixed(3)}in ${(pdfView.h / 96).toFixed(3)}in;margin:0}
-html,body{margin:0;padding:0;background:#fff}
-.kwx{display:block;height:auto;min-height:0;overflow:visible;background:#fff}
-.kwx-sheet{break-after:page}.kwx-sheet:last-child{break-after:auto}
-*{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style></head>
-<body><div class="kwx">${sheets}</div></body></html>`);
+<style>${printCss(pdfView.w, pdfView.h)}</style></head>
+<body><div class="kwx">${sheetsHtml(pdfView.html, pdfView.w, pdfView.h)}</div></body></html>`);
     d.close();
     try { await d.fonts?.ready; } catch { /* fonts API unavailable */ }
     await Promise.all(Array.from(d.images).map((img) => (img.complete ? 0 : new Promise((r) => { img.onload = img.onerror = r; }))));
@@ -6018,6 +6338,7 @@ html,body{margin:0;padding:0;background:#fff}
               <p className="kwx-fill-sub">
                 This document uses {fillDlg.names.length} variable{fillDlg.names.length === 1 ? "" : "s"}. The preview shows it
                 with these values; the document itself isn't changed. Leave a field empty to show the variable as it is.
+                {" "}Making many? <button type="button" className="kwx-linkbtn" onClick={openGenerate}>Generate them from a spreadsheet</button>.
               </p>
               <div className="kwx-fill-list">
                 {fillDlg.names.map((n, i) => {
@@ -6043,6 +6364,239 @@ html,body{margin:0;padding:0;background:#fff}
         </div>
       )}
 
+      {/* ── Generate from data: 1 Data · 2 Match · 3 Review ── */}
+      {gen.open && (() => {
+        const rows = genData.rows || [];
+        const cols = genData.columns || [];
+        const ready = !genData.error && rows.length > 0;
+        const builtins = builtinValues();
+        const missing = ready ? checkRecords(rows, genMapping, builtins) : [];
+        const incomplete = missing.filter((m) => m.length).length;
+        const usedCols = new Set(Object.values(genMapping).filter((m) => m.kind === "column").map((m) => m.column));
+        const unused = cols.filter((c) => !usedCols.has(c));
+        const unmatched = genVars.filter((v) => genMapping[v]?.kind === "none");
+        const close = () => setGen((g) => ({ ...g, open: false }));
+        const go = (step) => setGen((g) => ({ ...g, step }));
+        const step = genVars.length === 0 ? "none" : gen.step;
+        const steps = [["data", "Data"], ["match", "Match"], ["review", "Review"]];
+        const sample = (v) => {
+          const m = genMapping[v];
+          if (!rows.length || !m) return "";
+          return recordValues(rows[0], { [v]: m }, builtins)[v];
+        };
+        const SHOW = 100;
+        return (
+          <div className="kwx-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }} onClick={(e) => e.stopPropagation()}>
+            <div className="kwx-dlg kwx-gen" role="dialog" aria-modal="true" aria-labelledby="kwx-gen-title" tabIndex={-1}
+              ref={(el) => { if (el && !el.contains(document.activeElement)) el.focus(); }}
+              onKeyDown={(e) => { if (e.key === "Escape") close(); }}>
+              <h3 id="kwx-gen-title"><Files size={15} /> Generate documents from data</h3>
+              {step !== "none" && (
+                <ol className="kwx-gen-steps">
+                  {steps.map(([k, label], i) => (
+                    <li key={k}>
+                      <button type="button" className={step === k ? "on" : ""} aria-current={step === k ? "step" : undefined}
+                        disabled={k !== "data" && !ready} onClick={() => go(k)}>
+                        <span className="kwx-gen-n">{i + 1}</span>{label}
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <div className="kwx-dlg-body">
+                {step === "none" && (
+                  <p className="kwx-fill-sub">
+                    This document has no variables yet. Add some from the <b>Variables</b> panel (for example <code>{"${Client}"}</code>),
+                    then each row of your data fills them in to make one document.
+                  </p>
+                )}
+
+                {step === "data" && (<>
+                  <p className="kwx-fill-sub">
+                    One document per row. The first row names the columns; a column with a variable's name fills that variable.
+                    Upload an Excel workbook, CSV or JSON, or paste cells from Excel or Google Sheets.
+                  </p>
+                  <div className="kwx-gen-tools">
+                    <button type="button" className="kwx-btn" onClick={() => genFileRef.current?.click()}><Upload size={14} /> Upload Excel, CSV or JSON</button>
+                    <button type="button" className="kwx-btn" onClick={downloadGenTemplate} title="A CSV with one column per variable, to fill in a spreadsheet">
+                      <Download size={14} /> CSV template
+                    </button>
+                    {(gen.text || gen.sheets) && <button type="button" className="kwx-btn" style={{ marginLeft: "auto" }}
+                      onClick={() => setGen((g) => ({ ...g, text: "", sheets: null, fileName: "", fileError: null }))}>Clear</button>}
+                    <input ref={genFileRef} type="file" hidden aria-label="Data file"
+                      accept=".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.json,text/csv,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                      onChange={(e) => { loadGenFile(e.target.files?.[0]); e.target.value = ""; }} />
+                  </div>
+                  {gen.sheets ? (
+                    <div className="kwx-gen-file">
+                      <FileSpreadsheet size={22} />
+                      <span className="kwx-gen-fname">{gen.fileName}</span>
+                      {gen.sheets.length > 1 ? (
+                        <label className="kwx-gen-sheet">Sheet
+                          <select value={gen.sheet} onChange={(e) => setGen((g) => ({ ...g, sheet: +e.target.value }))}>
+                            {gen.sheets.map((s, i) => <option key={i} value={i}>{s.name}</option>)}
+                          </select>
+                        </label>
+                      ) : <span className="kwx-gen-sheetname">{gen.sheets[0].name}</span>}
+                    </div>
+                  ) : (
+                    <textarea className="kwx-gen-text" spellCheck={false} aria-label="Data" autoFocus
+                      placeholder={`${genVars.filter((v) => !BUILTIN_VARS.some((b) => b.name === v)).slice(0, 3).join("\t") || "Name"}\n…one row per document…`}
+                      value={gen.text} onChange={(e) => setGen((g) => ({ ...g, text: e.target.value, fileName: "", fileError: null }))} />
+                  )}
+                  <p className={`kwx-gen-status${genData.error || gen.fileError ? " bad" : ""}`} role="status">
+                    {gen.fileError ? gen.fileError : genData.error ? genData.error : ready ? (<>
+                      <Check size={13} /> {rows.length} {rows.length === 1 ? "record" : "records"} · {cols.length} {cols.length === 1 ? "column" : "columns"}
+                      {" "}({genData.format === "xlsx" ? "Excel" : genData.format === "tsv" ? "pasted cells" : genData.format === "json" ? "JSON" : "CSV"}{gen.fileName ? `, ${gen.fileName}` : ""})
+                      {genData.truncated > 0 && <> · only the first {MAX_RECORDS} of {genData.truncated} are used</>}
+                    </>) : "Waiting for data."}
+                  </p>
+                </>)}
+
+                {step === "match" && (<>
+                  <p className="kwx-fill-sub">Where each variable's value comes from. Columns with the same name are matched for you.</p>
+                  <div className="kwx-gen-map">
+                    <div className="kwx-gen-mh"><span>Variable</span><span>Value from</span><span>First record</span></div>
+                    {genVars.map((v) => {
+                      const m = genMapping[v] || { kind: "none" };
+                      const isB = BUILTIN_VARS.some((b) => b.name === v);
+                      const sel = m.kind === "column" ? `c:${m.column}` : m.kind;
+                      const sv = sample(v);
+                      return (
+                        <div key={v} className="kwx-gen-mr">
+                          <span className="kwx-fill-name">{v}<code>{varToken(v)}</code></span>
+                          <span className="kwx-gen-src">
+                            <select aria-label={`Value for ${v}`} value={sel} className={m.kind === "none" ? "warn" : ""}
+                              onChange={(e) => {
+                                const x = e.target.value;
+                                setGenMap(v, x.startsWith("c:") ? { kind: "column", column: x.slice(2) }
+                                  : x === "fixed" ? { kind: "fixed", value: m.value || "" } : { kind: x });
+                              }}>
+                              <optgroup label="Columns">{cols.map((c) => <option key={c} value={`c:${c}`}>{c}</option>)}</optgroup>
+                              <optgroup label="Other">
+                                {isB && <option value="builtin">Built-in ({BUILTIN_VARS.find((b) => b.name === v).hint.split(",")[0].toLowerCase()})</option>}
+                                <option value="fixed">The same text for every document…</option>
+                                <option value="none">Leave as {varToken(v)}</option>
+                              </optgroup>
+                            </select>
+                            {m.kind === "fixed" && (
+                              <input type="text" aria-label={`Text for ${v}`} placeholder="Text for every document" value={m.value || ""}
+                                onChange={(e) => setGenMap(v, { kind: "fixed", value: e.target.value })} />
+                            )}
+                          </span>
+                          <span className={`kwx-gen-sample${String(sv).trim() ? "" : " empty"}`} title={sv}>{String(sv).trim() ? sv : "empty"}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {unmatched.length > 0 && <p className="kwx-gen-status bad">Not filled: {unmatched.join(", ")}. They will show as {"${…}"} in every document.</p>}
+                  {unused.length > 0 && <p className="kwx-gen-status">Columns not used: {unused.join(", ")}</p>}
+                </>)}
+
+                {step === "review" && (<>
+                  {gen.error && <p className="kwx-gen-error" role="alert">{gen.error}</p>}
+                  <div className="kwx-gen-out" role="radiogroup" aria-label="Output">
+                    <label className={gen.output === "files" ? "on" : ""} aria-disabled={!generator}>
+                      <input type="radio" name="kwx-gen-out" checked={gen.output === "files"} disabled={!generator}
+                        onChange={() => setGen((g) => ({ ...g, output: "files" }))} />
+                      <FolderArchive size={18} />
+                      <span><b>Separate PDF files</b>
+                        <em>{generator ? `${rows.length} PDF${rows.length === 1 ? "" : "s"}, one per row, downloaded as a ZIP` : "Sign in to make separate files"}</em></span>
+                    </label>
+                    <label className={gen.output === "combined" ? "on" : ""}>
+                      <input type="radio" name="kwx-gen-out" checked={gen.output === "combined"}
+                        onChange={() => setGen((g) => ({ ...g, output: "combined" }))} />
+                      <FileText size={18} />
+                      <span><b>One combined PDF</b><em>All of them in the preview, each on a new page</em></span>
+                    </label>
+                  </div>
+                  {gen.output === "files" && generator && (
+                    <div className="kwx-gen-names">
+                      <label htmlFor="kwx-gen-pattern">File names</label>
+                      <input id="kwx-gen-pattern" type="text" value={genPattern} spellCheck={false} maxLength={200}
+                        onChange={(e) => setGen((g) => ({ ...g, pattern: e.target.value }))} />
+                      <span className="kwx-gen-hint">
+                        Use {"${Variable}"} for a value. First file: <b>{rows.length ? fileNameFor(genPattern, recordValues(rows[0], genMapping, builtins), new Set(), `${safeName()} 1`) : ""}</b>
+                      </span>
+                    </div>
+                  )}
+                  <p className="kwx-fill-sub">
+                    {incomplete > 0
+                      ? <><b className="kwx-gen-warn">{incomplete} of {rows.length} leave a variable empty</b>; it shows as {"${…}"}.</>
+                      : <>All {rows.length} have every variable filled in.</>}
+                  </p>
+                  <div className="kwx-gen-table">
+                    <table>
+                      <thead><tr><th>#</th>{genVars.map((v) => <th key={v}>{v}</th>)}<th aria-label="Preview" /></tr></thead>
+                      <tbody>
+                        {rows.slice(0, SHOW).map((r, i) => {
+                          const vals = recordValues(r, genMapping, builtins);
+                          return (
+                            <tr key={i} className={missing[i].length ? "incomplete" : ""}>
+                              <td className="n">{i + 1}</td>
+                              {genVars.map((v) => {
+                                const val = String(vals[v] ?? "");
+                                return <td key={v} className={val.trim() ? "" : "miss"} title={val}>{val.trim() ? val : varToken(v)}</td>;
+                              })}
+                              <td className="act">
+                                <button type="button" className="kwx-t" title={`Preview document ${i + 1}`} aria-label={`Preview document ${i + 1}`}
+                                  onClick={() => generateRecords([i])}><Eye size={14} /></button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {rows.length > SHOW && <p className="kwx-gen-status">Showing the first {SHOW}; all {rows.length} are generated.</p>}
+                </>)}
+              </div>
+              <div className="kwx-dlg-foot">
+                {step === "match" && <button type="button" className="kwx-btn" style={{ marginRight: "auto" }} onClick={() => go("data")}>Back</button>}
+                {step === "review" && <button type="button" className="kwx-btn" style={{ marginRight: "auto" }} onClick={() => go("match")}>Back</button>}
+                <button type="button" className="kwx-btn" onClick={close}>{step === "none" ? "Close" : "Cancel"}</button>
+                {step === "data" && <button type="button" className="kwx-btn solid" disabled={!ready} onClick={() => go("match")}>Next: match</button>}
+                {step === "match" && <button type="button" className="kwx-btn solid" onClick={() => go("review")}>Next: review</button>}
+                {step === "review" && (
+                  gen.output === "files" && generator ? (
+                    <button type="button" className="kwx-btn solid" onClick={() => generateFiles(rows.map((_, i) => i))}>
+                      <FolderArchive size={14} /> Generate {rows.length} PDF {rows.length === 1 ? "file" : "files"}
+                    </button>
+                  ) : (
+                    <button type="button" className="kwx-btn solid" onClick={() => generateRecords(rows.map((_, i) => i))}>
+                      <Files size={14} /> Generate {rows.length} {rows.length === 1 ? "document" : "documents"}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Generating: the page behind is being filled and laid out, row by row ── */}
+      {genRun && (
+        <div className="kwx-scrim kwx-gen-run" onClick={(e) => e.stopPropagation()}>
+          <div className="kwx-dlg" role="alertdialog" aria-modal="true" aria-labelledby="kwx-genrun-t">
+            <div className="kwx-dlg-body">
+              <p id="kwx-genrun-t" className="kwx-gen-runt">
+                {genRun.phase === "pack" ? "Preparing fonts and pictures…"
+                  : genRun.phase === "pdf" ? `Making PDF files: ${genRun.done} of ${genRun.total}…`
+                  : genRun.phase === "download" ? "Downloading…"
+                  : `Laying out document ${genRun.done + 1} of ${genRun.total}…`}
+              </p>
+              {genRun.phase === "pdf" && <p className="kwx-gen-hint">On the server. You can keep this open or cancel.</p>}
+              <div className="kwx-gen-bar" role="progressbar" aria-valuemin={0} aria-valuemax={genRun.total} aria-valuenow={genRun.done}>
+                <span style={{ width: `${Math.round((genRun.done / genRun.total) * 100)}%` }} />
+              </div>
+            </div>
+            <div className="kwx-dlg-foot">
+              <button type="button" className="kwx-btn" autoFocus onClick={() => { genCancel.current = true; }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── PDF preview ── */}
       {pdfView && (() => {
         const avail = Math.max(320, window.innerWidth - 96);
@@ -6055,10 +6609,27 @@ html,body{margin:0;padding:0;background:#fff}
             <div className="kwx-pv-bar">
               <FileText size={15} />
               <b className="kwx-pv-name">{pdfView.name}.pdf</b>
-              <span className="kwx-pv-meta">{pdfView.html.length} {pdfView.html.length === 1 ? "page" : "pages"} · {pageSize}</span>
-              {pdfView.filled && <span className="kwx-pv-filled">Filled with your values</span>}
+              <span className="kwx-pv-meta">
+                {pdfView.records?.length > 1 && <>{pdfView.records.length} documents · </>}
+                {pdfView.html.length} {pdfView.html.length === 1 ? "page" : "pages"} · {pageSize}
+              </span>
+              {pdfView.filled && <span className="kwx-pv-filled">{pdfView.records ? "Filled from your data" : "Filled with your values"}</span>}
               <div className="kwx-spring" />
-              {(bodyVars.size > 0 || hfVars.size > 0) && (
+              {pdfView.records?.length > 1 && (
+                <select className="kwx-pv-zoom kwx-pv-jump" aria-label="Go to document" value=""
+                  onChange={(e) => {
+                    const r = pdfView.records[+e.target.value];
+                    document.querySelectorAll(".kwx-pv-page")[r.start]?.scrollIntoView({ block: "start" });
+                  }}>
+                  <option value="" disabled>Go to document…</option>
+                  {pdfView.records.map((r, k) => <option key={k} value={k}>{k + 1}. {r.label}</option>)}
+                </select>
+              )}
+              {pdfView.records ? (
+                <button className="kwx-pv-btn" onClick={openGenerate} title="Change the data or how it fills the variables">
+                  <Sheet size={14} /> Back to data
+                </button>
+              ) : (bodyVars.size > 0 || hfVars.size > 0) && (
                 <button className="kwx-pv-btn" onClick={() => { setPdfView(null); requestPreview(); }} title="Change the variable values">
                   Edit values
                 </button>
@@ -6073,13 +6644,18 @@ html,body{margin:0;padding:0;background:#fff}
               <button className="kwx-pv-btn icon" onClick={() => setPdfView(null)} title="Close  (Esc)" aria-label="Close"><X size={16} /></button>
             </div>
             <div className="kwx-pv-body">
-              {pdfView.html.map((h, i) => (
-                <div key={i} className="kwx-pv-page" style={{ width: pdfView.w * s, height: pdfView.h * s }}>
-                  <div className="kwx-sheet" style={{ width: pdfView.w, height: pdfView.h, transform: `scale(${s})` }}
-                    dangerouslySetInnerHTML={{ __html: h }} />
-                  <span className="kwx-pv-num">{i + 1} / {pdfView.html.length}</span>
-                </div>
-              ))}
+              {pdfView.html.map((h, i) => {
+                const rec = pdfView.records?.length > 1 ? pdfView.records.find((r) => i >= r.start && i < r.start + r.count) : null;
+                return (
+                  <div key={i} className="kwx-pv-page" style={{ width: pdfView.w * s, height: pdfView.h * s }}>
+                    <div className="kwx-sheet" style={{ width: pdfView.w, height: pdfView.h, transform: `scale(${s})` }}
+                      dangerouslySetInnerHTML={{ __html: h }} />
+                    <span className="kwx-pv-num">
+                      {rec ? <>{pdfView.records.indexOf(rec) + 1}. {rec.label} · {i - rec.start + 1} / {rec.count}</> : <>{i + 1} / {pdfView.html.length}</>}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
             <div className="kwx-pv-hint">Save as PDF opens the print dialog. Choose <b>Save as PDF</b> as the destination there; text stays selectable.</div>
           </div>
@@ -6123,6 +6699,11 @@ html,body{margin:0;padding:0;background:#fff}
                   <span className="kwx-micro">{ext}</span>
                 </button>
               ))}
+              <div className="kwx-menu-sep" role="separator" />
+              <button className="kwx-o" style={{ display: "flex", alignItems: "center", gap: 7, padding: "7px 8px" }} onClick={openGenerate}
+                title="One document per row of a spreadsheet, CSV or JSON">
+                <Files size={14} /><span>Many, from data…</span>
+              </button>
             </div>
           )}
         </div>
@@ -6352,6 +6933,11 @@ html,body{margin:0;padding:0;background:#fff}
                   })}
                   {varRows.length === 0 && <p className="kwx-empty">No variables match “{varQuery}”.</p>}
                 </div>
+                <button type="button" className="kwx-btn kwx-var-gen" onClick={openGenerate}
+                  disabled={bodyVars.size === 0 && hfVars.size === 0}
+                  title={bodyVars.size || hfVars.size ? "One document per row of a spreadsheet, CSV or JSON" : "Use a variable in the document first"}>
+                  <Files size={14} /> Generate from data…
+                </button>
                 <form className="kwx-var-add" onSubmit={addVariable} noValidate>
                   <label className="kwx-var-gh" htmlFor="kwx-newvar">Add a variable</label>
                   <div className="kwx-var-addrow">

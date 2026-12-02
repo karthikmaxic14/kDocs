@@ -11,3 +11,4 @@ verify/_writer.gen.js
 *.docx
 import-*.html
 *.log
+renderer

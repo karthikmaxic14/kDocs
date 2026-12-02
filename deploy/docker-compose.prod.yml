@@ -1,7 +1,8 @@
-# Karthik Docs on one server: HTTPS proxy → app (editor + API) → PostgreSQL, plus nightly backups.
+# Karthik Docs on one server: HTTPS proxy → app (editor + API) → PostgreSQL, plus nightly backups
+# and the PDF renderer (generating PDF files from data).
 #   cp .env.example .env   # fill it in
 #   docker compose -p karthik-docs -f docker-compose.prod.yml --env-file .env up -d --build
-# Only the proxy is reachable from outside; the app and database stay on the internal network.
+# Only the proxy is reachable from outside; the app, database and renderer stay on the internal network.
 
 services:
   db:
@@ -28,6 +29,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      renderer:
+        condition: service_started
     environment:
       DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB}
       DB_USERNAME: ${POSTGRES_USER}
@@ -38,6 +41,21 @@ services:
       # Keep true. false only for a plain-HTTP test deployment (no domain, no HTTPS):
       # browsers drop Secure cookies over http, which signs people out on every reload.
       APP_AUTH_COOKIE_SECURE: ${APP_AUTH_COOKIE_SECURE:-true}
+      APP_GENERATION_RENDERER_URL: http://renderer:3100
+      APP_GENERATION_CONCURRENCY: ${RENDERER_CONCURRENCY:-2}
+
+  # HTML → PDF with headless Chromium, for "Generate from data". Internal only: no ports.
+  # Each PDF renders with JavaScript off and all network requests refused.
+  renderer:
+    build:
+      context: ../renderer
+    image: karthik-docs-renderer:${APP_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      CONCURRENCY: ${RENDERER_CONCURRENCY:-2}
+    # Chromium needs memory per PDF in flight; keep it from starving the database.
+    mem_limit: ${RENDERER_MEMORY:-1g}
+    init: true
 
   proxy:
     image: caddy:2
