@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "verify": "node verify/extract-writer.cjs && node verify/verify-export.cjs && node verify/verify-pagebreaks.cjs && node verify/verify-headerfooter.cjs && node verify/verify-import.cjs"
+    "verify": "node verify/extract-writer.cjs && node verify/verify-export.cjs && node verify/verify-pagebreaks.cjs && node verify/verify-headerfooter.cjs && node verify/verify-import.cjs && node verify/verify-storage.mjs"
   },
   "dependencies": {
     "@fontsource/caladea": "^5.2.8",

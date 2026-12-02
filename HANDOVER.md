@@ -145,8 +145,79 @@ If the reader throws, the app falls back to mammoth, which keeps semantics only.
   - `savedRange` is refreshed by `refresh()` on `selectionchange`, only while the caret is inside a document.
   - `refresh()` returns early while focus is inside `.kwx-picker` or `.kwx-dlg`. Without that, typing in a colour picker's hex box would unmount the Table bar.
 - **Draft autosave:**
-  - `scheduleSave()` writes JSON to `window.storage` under the key `kwx-doc-v1`.
-  - It holds the HTML, page setup, header/footer HTML for every slot, `evenOdd`, `pageBorder` and `iv` (the import version).
+  - `scheduleSave()` waits 1 s after an edit, then writes the draft JSON string through the storage seam (below).
+  - The draft holds `name`, `pageSize`, `margin`, `ml`, `mr`, `iv` (import version), `html`, `hfOn`, `firstDiff`, `headerHtml`, `footerHtml`, `headerFirstHtml`, `footerFirstHtml`, `headerDist`, `footerDist`, `evenOdd`, `headerEvenHtml`, `footerEvenHtml`, `pageBorder`, `variables` and `at`.
+  - `variables` (the user's own variable names, an array of strings) was added later and is optional: older drafts without it load fine. Pictures are embedded as base64 inside `html`, so drafts can be several MB.
+
+### 3.5 Storage seam (how a host page plugs in storage)
+
+The editor takes three optional props. With none, it behaves exactly as before: `window.storage`, key `kwx-doc-v1`.
+
+| Prop | Meaning |
+|---|---|
+| `storage` | An object shaped like `window.storage`: `get(key)` returns `{ value }` or throws; `set(key, string)` saves. |
+| `docKey` | The key this document's draft is stored under. |
+| `onSaveState` | Called with `{ status: "saving" \| "saved" \| "failed", at, result, error }`. |
+
+- **Loading happens once, when the editor mounts.** To open another document, remount it: `<WordDocumentEditor key={docId} docKey={docId} storage={adapter} />`.
+- **Load errors:** if `get` throws an error with `notFound: true`, the editor starts fresh. Any other load error from a host storage stops autosaving, so the sample text can never be saved over a real document.
+- **Save errors** carrying a `userMessage` show it in the editor's status note.
+- **Adapters** live in `src/storage/`:
+  - `LocalStorageAdapter`: today's behaviour. A full browser store gives a "quota" error with a message for the user.
+  - `ApiStorageAdapter`: built for the planned endpoints, `GET /api/v1/documents/{id}` returning `{ revision, content }` and `PUT /api/v1/documents/{id}/content` with `If-Match`. It keeps one save in flight, collapses queued edits to the newest draft, and moves the revision on only after the server confirms. A 409/412 stops all further saves. Failed drafts are kept as `kwx-recovery-{id}` in localStorage, offline saves retry with backoff, and `onStatus` reports saving / saved / offline / conflict / failed.
+  - `createDocumentStorage({ mode })` chooses between the two.
+- **Backend:** see §3.7. The editor isn't connected to it yet.
+
+### 3.6 App shell: sign-in around the editor
+
+`src/main.jsx` renders `src/App.jsx`, not the editor directly. The editor file is unchanged.
+
+- **`src/api/apiClient.js`:** all API calls.
+  - The access token is kept **in memory only**.
+  - A 401 triggers one automatic refresh and retry.
+  - Refreshes are serialised across tabs with Web Locks (`navigator.locks`), because concurrent refreshes would trip the server's reuse detection.
+  - Errors come back as `ApiError` with `status`, `code`, `fieldErrors` and `retryAfter`.
+- **`src/auth/AuthContext.jsx`:** the state is `loading` → `signedOut` | `signedIn` | `local`.
+  - On start, a silent refresh from the cookie signs the user back in.
+  - "Continue without an account" gives today's local-only editor.
+- **`src/pages/AuthPage.jsx`:** sign in and create account. Server field errors show under their fields.
+- **`src/components/AccountBar.jsx`:**
+  - shows the organization/workspace picker (the choice is remembered per user), your role, your name and sign out;
+  - in local mode, a note that documents stay in this browser.
+- **Product name:** set in `src/appInfo.js`.
+- **Dev proxy:** `vite.config.js` proxies `/api` to the backend (default `http://localhost:8090`; override with `VITE_API_PROXY`), so the browser sees one origin.
+- **Not connected yet:** the editor still saves locally. The workspace picker becomes meaningful when documents move to the server (Milestone 4).
+
+### 3.7 Backend (`backend/`)
+
+- **Status:** Milestones 1 (foundation), 2 (authentication) and 3 (organizations and workspaces) are done.
+- **Tenant model:**
+  - organizations → workspaces, with memberships and roles;
+  - `PermissionService` decides all access: non-members get 404, too low a role gets 403;
+  - composite foreign keys stop cross-tenant memberships in the database itself;
+  - registration creates the user, an owned organization and a "General" workspace in one transaction;
+  - `/auth/me` returns the organizations and their visible workspaces.
+- **Authentication:**
+  - register, login, refresh, logout and me under `/api/v1/auth`;
+  - 15-minute HS256 access tokens (`APP_JWT_SECRET`);
+  - rotating refresh tokens kept as hashes in a `kd_refresh` HttpOnly, SameSite=Strict cookie, with reuse detection that revokes the whole session;
+  - CSRF protection on the cookie endpoints via a required `X-Requested-With` header;
+  - CORS limited to `APP_CORS_ORIGINS`;
+  - in-memory rate limits.
+
+  Details and remaining gaps are in `backend/README.md`. The editor must send one refresh at a time: concurrent refreshes count as reuse.
+- **Stack:** Java 21, Spring Boot 4.2.0, Maven, PostgreSQL 18, Flyway 12, springdoc 3.2.1.
+- **What it has:**
+  - `/actuator/health`;
+  - `/api/v1/info`;
+  - one RFC 9457 problem-details error format (`ApiExceptionHandler`, `ApiException`);
+  - OpenAPI;
+  - a baseline migration only.
+- **Tests:** `mvn test` boots the app against a real **embedded PostgreSQL** (zonky). This machine has no Docker, so Testcontainers isn't used.
+- **Running it:**
+  - `mvn spring-boot:test-run` runs it locally without Docker, on port **8090**, because Apache owns 8080 on the dev machine.
+  - `docker-compose.yml` + `mvn spring-boot:run` is the Docker path, on 8080.
+- **Next milestones:** authentication, then the tenant model, then document persistence. See `backend/README.md`.
 
 ---
 
@@ -178,6 +249,7 @@ Most features are encoded as markup in the editable DOM. The reader produces it,
 | `span.kwx-eq[data-tex][data-display]` | Equation: LaTeX source, inline (0) or display (1); contains rendered `<math>` |
 | `.kwx-hf` with `.z.l` / `.z.c` / `.z.r` | Header/footer tabbed line with left/centre/right zones |
 | `mark.kwx-hit` | Find highlights; stripped before save and export |
+| `${Name}` (plain text) | A template variable. There is deliberately **no markup**: the token is ordinary text in whatever run it sits in, so it keeps that formatting and exports to Word as text. The editor tints it on screen with the CSS Custom Highlight API (`paintVariableHighlights`, highlight name `kwx-var`). `VAR_RE` finds tokens, including ones split across runs within one paragraph. |
 
 ---
 
@@ -223,6 +295,18 @@ Every item below was verified in the running app (headless Edge driven by playwr
 - **PDF preview** (Preview button, Ctrl+P, or Export → PDF): page-by-page read-only copies of the layout, including headers, footers and borders, with zoom. "Save as PDF" prints through a hidden iframe, giving vector, selectable text.
 - **Export formats:** `.docx`, HTML, Markdown, plain text.
 
+**Template variables (side panel → Variables tab)**
+- The panel lists:
+  - your variables, saved in the draft;
+  - variables found in the document, including headers and footers, with use counts;
+  - built-ins: Current date, Current time, Document name.
+- It also has search, add (validated: no `$ { }`, at most 60 characters, no duplicates) and remove. Removing a variable from the list leaves its uses in the document alone.
+- Clicking a variable types `${Name}` at the cursor with `insertText`. It takes the surrounding run's formatting exactly, and one Ctrl+Z undoes it.
+- **Verified:** inserted into red, bold, 16pt Georgia text, it exports to Word inside that same run (`<w:color C00000/>`, `<w:sz 32/>`, Georgia, bold).
+- **Not built yet:** filling values in (generation). That's the later templates and generation milestone.
+- **Layout:** Page setup shows only under the Outline tab, so the Variables list gets the full height.
+- **Gotcha:** this module defines its own `CSS` constant (the stylesheet string), which hides the browser's global `CSS`. Use `window.CSS` for browser CSS APIs.
+
 **Hidden for now, at the user's request: Symbol and Equation buttons**
 - The code is complete. Re-enable each with one line in the toolbar JSX:
   - `<SymbolPicker open={pop} setOpen={setPop} onPick={(ch) => cmd("insertText", ch)} />`
@@ -258,6 +342,7 @@ Every item below was verified in the running app (headless Edge driven by playwr
 - **Node (CI-able):** `npm run verify`.
   - `verify-import.cjs`: 94 PASS.
   - `verify-headerfooter.cjs`: 15 PASS.
+  - `verify-storage.mjs`: 16 PASS. Covers the storage adapters against an in-memory fake of the API: queueing, revisions, conflicts, offline retry and recovery.
   - It builds documents through the extracted writer in jsdom and asserts on the XML and on re-import.
 - **Browser UI tests** used during development are **not in the repo.** They were throwaway playwright-core scripts driving installed Edge (`msedge.exe`) against `npm run dev`: they clicked toolbar buttons, read the DOM and took screenshots. Worth recreating under `verify/ui/` if UI regressions matter.
 - **Word fidelity checks:** PowerShell COM scripts opened exported files in Word and compared measured paragraph positions per page with the editor. Results:

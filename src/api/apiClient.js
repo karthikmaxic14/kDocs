@@ -1,0 +1,147 @@
+/* Talks to the Karthik Docs API.
+   - The access token lives only in memory (never localStorage): a page script
+     can't find it on disk, and a reload gets a fresh one from the refresh cookie.
+   - The refresh token is an HttpOnly cookie the browser sends to /api/v1/auth only;
+     this code never sees it. Refresh and logout must carry X-Requested-With.
+   - A 401 on a normal call triggers one refresh and one retry.
+   - Refreshes are serialised across tabs (Web Locks): the server treats two uses
+     of the same refresh token as theft and signs the user out everywhere. */
+
+export const API_BASE = import.meta.env?.VITE_API_BASE || "/api/v1";
+const APP_HEADER = { "X-Requested-With": "KarthikDocs" };
+
+/** An error from the API, in its problem-details form. */
+export class ApiError extends Error {
+  constructor(status, problem = {}) {
+    super(problem.detail || problem.title || `Request failed (${status})`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = problem.code || (status === 0 ? "offline" : `http_${status}`);
+    this.fieldErrors = problem.errors || {};
+    this.retryAfter = problem.retryAfter;
+  }
+}
+
+let accessToken = null;
+let accessExpiresAt = 0;
+let refreshing = null;
+const listeners = new Set();
+
+/** Be told when the session ends unexpectedly (refresh failed, reuse detected…). */
+export function onSessionLost(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+function setAccess(res) {
+  accessToken = res?.accessToken || null;
+  accessExpiresAt = res?.expiresAt ? Date.parse(res.expiresAt) : 0;
+}
+
+export function hasAccessToken() {
+  return !!accessToken;
+}
+
+async function raw(path, { method = "GET", body, headers = {}, auth = true } = {}) {
+  let res;
+  try {
+    res = await fetch(API_BASE + path, {
+      method,
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(auth && accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        ...headers,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError(0, { detail: "Can't reach the server. Check your connection and try again." });
+  }
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!res.ok) {
+    const problem = data && typeof data === "object" ? data : {};
+    const ra = res.headers.get("Retry-After");
+    if (ra) problem.retryAfter = Number(ra);
+    if (res.status >= 500 && !problem.code) {
+      /* Not our API's JSON: the dev proxy or a gateway answered because the API is down. */
+      problem.detail = "The server isn't running or can't be reached right now.";
+      problem.code = "server_unavailable";
+    } else if (res.status >= 500 && !problem.detail) {
+      problem.detail = "The server had a problem. Please try again shortly.";
+    }
+    throw new ApiError(res.status, problem);
+  }
+  return data;
+}
+
+/** One refresh at a time, in this tab and across tabs. Resolves to true when signed in. */
+export function refreshSession() {
+  if (refreshing) return refreshing;
+  const run = async () => {
+    /* Another tab may have refreshed while we waited for the lock: its new
+       cookie is already ours, so just refresh again with it. */
+    try {
+      const res = await raw("/auth/refresh", { method: "POST", headers: APP_HEADER, auth: false });
+      setAccess(res);
+      return true;
+    } catch (e) {
+      setAccess(null);
+      if (e.code === "refresh_reused") listeners.forEach((fn) => fn(e));
+      if (e.status === 0 || e.status >= 500) throw e;   // can't tell: don't pretend to be signed out
+      return false;
+    }
+  };
+  const locked = typeof navigator !== "undefined" && navigator.locks?.request
+    ? navigator.locks.request("kd-refresh", run)
+    : run();
+  refreshing = locked.finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+/** Call the API as the signed-in user; refreshes once on an expired token. */
+export async function api(path, options = {}) {
+  if (accessToken && accessExpiresAt && Date.now() > accessExpiresAt - 30_000) {
+    await refreshSession().catch(() => {});
+  }
+  try {
+    return await raw(path, options);
+  } catch (e) {
+    if (e.status !== 401 || options.auth === false) throw e;
+    const ok = await refreshSession().catch(() => false);
+    if (!ok) {
+      listeners.forEach((fn) => fn(e));
+      throw e;
+    }
+    return raw(path, options);
+  }
+}
+
+export async function login(email, password) {
+  const res = await raw("/auth/login", { method: "POST", body: { email, password }, auth: false });
+  setAccess(res);
+  return res;
+}
+
+export function register({ firstName, lastName, email, password, organizationName }) {
+  return raw("/auth/register", {
+    method: "POST",
+    auth: false,
+    body: { firstName, lastName, email, password, ...(organizationName ? { organizationName } : {}) },
+  });
+}
+
+export async function logout() {
+  try {
+    await raw("/auth/logout", { method: "POST", headers: APP_HEADER, auth: false });
+  } finally {
+    setAccess(null);
+  }
+}
+
+export const getMe = () => api("/auth/me");
+export const getApiInfo = () => raw("/info", { auth: false });

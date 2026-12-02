@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import WordDocumentEditor from './WordDocumentEditor.jsx';
+import App from './App.jsx';
 
 /* Calibri and Cambria are Microsoft-licensed — without Office installed,
    browsers fall back past them. Carlito/Caladea are the metrically-identical
@@ -49,5 +49,5 @@ if (typeof window !== 'undefined' && !window.storage) {
 }
 
 createRoot(document.getElementById('root')).render(
-  <React.StrictMode><WordDocumentEditor /></React.StrictMode>
+  <React.StrictMode><App /></React.StrictMode>
 );

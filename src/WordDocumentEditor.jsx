@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import mammoth from "mammoth";
 import { unzipSync } from "fflate";
 import { eqHtml, texToMathML, texToOmml, ommlToTex, EQ_GREEK, EQ_OPS, EQ_SYMS } from "./eqmath.js";
@@ -2648,6 +2648,39 @@ const CSS = `
 .kwx-o.h4,.kwx-o.h5,.kwx-o.h6{padding-left:40px;font-size:12px}
 .kwx-empty{margin:4px 6px;padding:14px 12px;font-size:12px;color:var(--ink-3);line-height:1.5;
  border:1px dashed var(--line-2);border-radius:8px;text-align:center}
+/* side panel: Outline | Variables */
+.kwx-rail-tabs{display:flex;gap:2px;padding:2px;border-radius:8px;background:var(--hover)}
+.kwx .kwx-rail-tabs button{height:24px;padding:0 10px;border-radius:6px;font-size:11.5px;font-weight:600;color:var(--ink-2)}
+.kwx .kwx-rail-tabs button.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(16,24,40,.12)}
+.kwx-vars{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:2px 10px 12px}
+.kwx-var-in{width:100%;height:30px;padding:0 9px;border:1px solid var(--line-2);border-radius:7px;background:#fff;
+ font:inherit;font-size:12.5px;color:var(--ink)}
+.kwx-var-in:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
+.kwx-var-in[aria-invalid="true"]{border-color:#d0463b}
+.kwx-var-hint{margin:0;font-size:11.5px;line-height:1.4;color:var(--ink-3)}
+.kwx-var-list{flex:1;min-height:0;overflow:auto;margin:0 -4px;padding:0 4px}
+.kwx-var-group{margin-bottom:8px}
+.kwx-var-gh{display:block;margin:6px 2px 4px;font-size:10px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+.kwx-var-row{display:flex;align-items:center;gap:2px;border-radius:7px}
+.kwx-var-row:hover{background:var(--hover)}
+.kwx .kwx-var-item{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:6px;row-gap:1px;
+ align-items:center;padding:5px 8px;border-radius:7px;text-align:left}
+.kwx .kwx-var-item:hover .kwx-var-tok{color:var(--accent)}
+.kwx-var-name{grid-column:1;min-width:0;font-size:12.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kwx-var-tok{grid-column:1;grid-row:2;min-width:0;font:10.5px ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--ink-3);
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kwx-var-n{grid-column:2;grid-row:1 / span 2;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--accent-soft);color:var(--accent);
+ font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.kwx .kwx-var-x{flex:none;width:24px;height:24px;border-radius:6px;color:var(--ink-3);display:inline-flex;align-items:center;justify-content:center;opacity:0}
+.kwx-var-row:hover .kwx-var-x,.kwx .kwx-var-x:focus-visible{opacity:1}
+.kwx .kwx-var-x:hover{color:#c0392b;background:#fdecea}
+.kwx-var-add{border-top:1px solid var(--line);padding-top:6px}
+.kwx-var-addrow{display:flex;gap:6px}
+.kwx-var-addrow .kwx-var-in{flex:1;min-width:0}
+.kwx .kwx-btn.kwx-var-addbtn{height:30px;padding:0 12px}
+.kwx-var-err{margin:5px 2px 0;font-size:11.5px;color:#b3362c}
+/* template variables tinted on screen by the CSS Custom Highlight API; nothing is added to the document */
+::highlight(kwx-var){background-color:rgba(47,95,208,.16)}
 .kwx-setup{border-top:1px solid var(--line);padding:14px;display:flex;flex-direction:column;gap:9px;
  background:linear-gradient(180deg,#fafbfc,#fff);overflow:auto;max-height:60%}
 .kwx-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -3265,6 +3298,70 @@ const EQ_PALETTE = [
     .map((n) => [EQ_OPS[n] || EQ_SYMS[n], `\\${n} `, n])],
 ];
 
+/* ── Template variables ──
+   A variable is just the text ${Name} in the document. The Variables panel
+   types it at the caret (insertText), so it takes the formatting there exactly
+   as typing would, and Ctrl+Z undoes it. On screen every ${…} is tinted with
+   the CSS Custom Highlight API: no wrapper elements, so the document and the
+   .docx stay plain text, ready for a generator to fill in. Typed or imported
+   ${…} text is a variable too (found by VAR_RE). */
+const BUILTIN_VARS = [
+  { name: "Current date", hint: "Today's date, filled in when the document is generated" },
+  { name: "Current time", hint: "The time, filled in when the document is generated" },
+  { name: "Document name", hint: "This document's name" },
+];
+const VAR_RE = /\$\{([^{}\n\r$]{1,60})\}/g;
+const MAX_VAR_LEN = 60;
+/** name → number of uses in the text */
+const countVars = (text) => {
+  const m = new Map();
+  for (const x of String(text || "").matchAll(VAR_RE)) {
+    const n = x[1].trim();
+    if (n) m.set(n, (m.get(n) || 0) + 1);
+  }
+  return m;
+};
+const varKey = (m) => [...m.entries()].map(([k, v]) => `${k}\u0001${v}`).sort().join("\u0002");
+const varToken = (name) => "${" + name + "}";
+
+/* Tint every ${…} in the page and in headers/footers. Text runs are joined per
+   paragraph, so a variable split across differently formatted runs (as Word
+   often saves them) is still found; a token never spans two paragraphs.
+   Browsers without the Highlight API simply show no tint. */
+function paintVariableHighlights() {
+  /* window.CSS: this module's own `CSS` constant (the stylesheet) hides the global. */
+  const css = typeof window !== "undefined" ? window.CSS : undefined;
+  if (!css || !css.highlights || typeof Highlight === "undefined") return;
+  const ranges = [];
+  const BLOCK = "p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,div";
+  document.querySelectorAll(".kwx-doc, .kwx-hfw").forEach((root) => {
+    let text = "";
+    const map = [];               // [start offset in text, text node]
+    let lastBlock;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const blk = n.parentElement?.closest(BLOCK);
+      if (blk !== lastBlock) { text += "\n"; lastBlock = blk; }
+      map.push([text.length, n]);
+      text += n.data;
+    }
+    const at = (pos, isEnd) => {
+      for (let i = map.length - 1; i >= 0; i--) {
+        const [s, n] = map[i];
+        if (isEnd ? s < pos : s <= pos) return [n, Math.min(pos - s, n.data.length)];
+      }
+      return null;
+    };
+    for (const m of text.matchAll(VAR_RE)) {
+      const a = at(m.index, false), z = at(m.index + m[0].length, true);
+      if (!a || !z) continue;
+      const r = new Range();
+      try { r.setStart(a[0], a[1]); r.setEnd(z[0], z[1]); ranges.push(r); } catch { /* node changed meanwhile */ }
+    }
+  });
+  css.highlights.set("kwx-var", new Highlight(...ranges));
+}
+
 /* A toolbar button that opens a short menu of commands. */
 const Drop =({ id, open, setOpen, title, children, items, onOpen }) => (
   <div className="kwx-pop">
@@ -3288,13 +3385,26 @@ const Drop =({ id, open, setOpen, title, children, items, onOpen }) => (
   </div>
 );
 
-export default function WordDocumentEditor() {
+/* Storage seam. With no props the editor behaves as it always has: one draft
+   in window.storage under "kwx-doc-v1". A host page can instead pass
+   - storage:     an object with window.storage's shape — get(key) → { value }
+                  (throws when there is none), set(key, string) — e.g. an API adapter;
+   - docKey:      the key this document's draft lives under;
+   - onSaveState: called with { status: "saving" | "saved" | "failed", at, result, error }.
+   The draft itself (the JSON string) is passed through untouched. Load happens
+   once, when the editor mounts: to open another document, remount it (key={docId}). */
+export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null } = {}) {
   const deskRef = useRef(null);
   const editRef = useRef(null);
   const fileRef = useRef(null);
   const imgRef = useRef(null);
   const rulerRef = useRef(null);
   const saveTimer = useRef(null);
+  /* Latest props in refs: the save/load callbacks keep stable identities. */
+  const storeRef = useRef(null);
+  storeRef.current = { storage, docKey, onSaveState };
+  const store = () => storeRef.current.storage || window.storage || null;
+  const loadFailed = useRef(false);   // the host storage couldn't load this document: never autosave over it
   const bootstrapped = useRef(false);
   const hfActiveRef = useRef(null);
   const headPage = useRef(new Map());   // heading element → 0-based page, from the last layout pass
@@ -3325,6 +3435,12 @@ export default function WordDocumentEditor() {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [rail, setRail] = useState(true);
+  const [railTab, setRailTab] = useState("outline");        // "outline" | "variables"
+  const [customVars, setCustomVars] = useState([]);           // the user's own variable names (saved in the draft)
+  const [bodyVars, setBodyVars] = useState(() => new Map());  // ${…} found in the page text → count
+  const [varQuery, setVarQuery] = useState("");
+  const [newVar, setNewVar] = useState("");
+  const [varErr, setVarErr] = useState(null);
   const [drop, setDrop] = useState(false);
   const [pop, setPop] = useState(null);
   /* Last colours used — shown under the picker icons, as in Word. */
@@ -3691,6 +3807,10 @@ export default function WordDocumentEditor() {
       chars: text.replace(/\n/g, "").length,
       paras: ed.querySelectorAll("p,h1,h2,h3,h4,h5,h6,li,blockquote,pre").length,
     });
+    /* ${…} variables used in the page text, for the Variables panel. */
+    const used = countVars(ed.textContent);
+    setBodyVars((prev) => (varKey(prev) === varKey(used) ? prev : used));
+    requestAnimationFrame(paintVariableHighlights);
     setOutline(
       Array.from(ed.querySelectorAll("h1,h2,h3,h4,h5,h6")).map((h, i) => {
         if (!h.id) h.id = `kwx-h-${i}`;
@@ -3702,7 +3822,7 @@ export default function WordDocumentEditor() {
   /* ── toolbar active state ────────────────────────────────────────── */
   const refresh = useCallback(() => {
     /* Typing in a colour picker or dialog moves focus out of the page — keep the toolbar state (and the table bar) as it was. */
-    if (document.activeElement?.closest?.(".kwx-picker, .kwx-dlg")) return;
+    if (document.activeElement?.closest?.(".kwx-picker, .kwx-dlg, .kwx-vars")) return;
     const q = (c) => { try { return document.queryCommandState(c); } catch { return false; } };
     const sel = window.getSelection();
     let node = sel && sel.anchorNode;
@@ -3751,24 +3871,31 @@ export default function WordDocumentEditor() {
   const scheduleSave = useCallback(() => {
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
+      const st = store();
+      if (!st || !editRef.current || loadFailed.current) return;
+      const { docKey: key, onSaveState: report } = storeRef.current;
+      report?.({ status: "saving", at: Date.now() });
       try {
-        if (!window.storage || !editRef.current) return;
-        await window.storage.set(
-          "kwx-doc-v1",
+        const result = await st.set(
+          key,
           JSON.stringify({
             name, pageSize, margin, ml, mr, iv: IMPORT_VERSION, html: cleanHtml(),
             hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist,
-            evenOdd, headerEvenHtml, footerEvenHtml, pageBorder,
+            evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, variables: customVars,
             at: Date.now(),
           })
         );
         setDirty(false);
         setSaved(new Date());
-      } catch {
-        /* storage unavailable — the document still lives in the editor */
+        report?.({ status: "saved", at: Date.now(), result });
+      } catch (error) {
+        /* Not saved (storage full, offline, edited elsewhere…). The document
+           still lives in the editor and stays marked unsaved; say why once. */
+        report?.({ status: "failed", at: Date.now(), error });
+        if (error?.userMessage) setNote(error.userMessage);
       }
     }, 1000);
-  }, [name, pageSize, margin, ml, mr, cleanHtml, hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist, evenOdd, headerEvenHtml, footerEvenHtml, pageBorder]);
+  }, [name, pageSize, margin, ml, mr, cleanHtml, hfOn, firstDiff, headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerDist, footerDist, evenOdd, headerEvenHtml, footerEvenHtml, pageBorder, customVars]);
 
   const touched = useCallback(() => {
     setDirty(true);
@@ -3784,7 +3911,8 @@ export default function WordDocumentEditor() {
     (async () => {
       let html = SEED;
       try {
-        const r = window.storage && (await window.storage.get("kwx-doc-v1"));
+        const st = store();
+        const r = st && (await st.get(storeRef.current.docKey));
         if (r?.value) {
           const d = JSON.parse(r.value);
           if (d.html && d.html.trim()) {
@@ -3802,6 +3930,7 @@ export default function WordDocumentEditor() {
             if (d.footerFirstHtml) setFooterFirstHtml(d.footerFirstHtml);
             if (typeof d.evenOdd === "boolean") setEvenOdd(d.evenOdd);
             setPageBorder(d.pageBorder && typeof d.pageBorder === "object" ? d.pageBorder : null);
+            if (Array.isArray(d.variables)) setCustomVars(d.variables.filter((v) => typeof v === "string" && v.trim()).slice(0, 200));
             if (d.headerEvenHtml) setHeaderEvenHtml(d.headerEvenHtml);
             if (d.footerEvenHtml) setFooterEvenHtml(d.footerEvenHtml);
             if (typeof d.headerDist === "number") setHeaderDist(d.headerDist);
@@ -3815,8 +3944,15 @@ export default function WordDocumentEditor() {
               : "Restored your last draft.");
           }
         }
-      } catch {
-        /* nothing stored yet */
+      } catch (error) {
+        /* Nothing stored yet. But a host-supplied storage that failed for any
+           other reason (offline, no access…) must not have its document
+           replaced by the sample on the next autosave: stop saving instead. */
+        if (storeRef.current.storage && !error?.notFound) {
+          loadFailed.current = true;
+          setNote(error?.userMessage || "Couldn't open this document, so changes here won't be saved. Reload to try again.");
+          storeRef.current.onSaveState?.({ status: "failed", at: Date.now(), error });
+        }
       }
       if (editRef.current) editRef.current.innerHTML = html;
       try {
@@ -3834,6 +3970,18 @@ export default function WordDocumentEditor() {
     setDirty(true);
     scheduleSave();
   }, [pageBorder]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* So is adding or removing a variable in the Variables panel. */
+  const varsSeen = useRef(false);
+  useEffect(() => {
+    if (!varsSeen.current) { varsSeen.current = true; return; }
+    setDirty(true);
+    scheduleSave();
+  }, [customVars]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* Header/footer previews are re-rendered from state: re-tint their variables afterwards. */
+  useEffect(() => {
+    const id = requestAnimationFrame(paintVariableHighlights);
+    return () => cancelAnimationFrame(id);
+  }, [headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerEvenHtml, footerEvenHtml, hfOn, hfActive, pages, firstDiff, evenOdd]);
 
   useEffect(() => {
     const ed = editRef.current;
@@ -4331,6 +4479,55 @@ export default function WordDocumentEditor() {
     setEqDlg((d) => ({ ...d, tex: tex.slice(0, a) + ins + tex.slice(z) }));
     requestAnimationFrame(() => { if (eqInput.current) { eqInput.current.focus(); eqInput.current.setSelectionRange(caret, caret); } });
   };
+
+  /* ── template variables ── */
+  /* Type ${name} at the caret: exactly like typing, so it takes the formatting of
+     the text there (font, size, colour, bold…) and Ctrl+Z removes it. */
+  const insertVariable = (name) => {
+    const clean = String(name || "").trim();
+    if (!clean) return;
+    withSel(() => {
+      try { document.execCommand("insertText", false, varToken(clean)); } catch { /* unsupported */ }
+      afterEdit();
+    });
+  };
+  /* Variables used in headers and footers count too (their HTML lives in state). */
+  const hfVars = useMemo(() => countVars(
+    [headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerEvenHtml, footerEvenHtml]
+      .join("\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ")),
+  [headerHtml, footerHtml, headerFirstHtml, footerFirstHtml, headerEvenHtml, footerEvenHtml]);
+  /* The panel's rows: your variables, then ones found in the document, then built-ins. */
+  const varRows = useMemo(() => {
+    const uses = (n) => (bodyVars.get(n) || 0) + (hfVars.get(n) || 0);
+    const seen = new Set();
+    const rows = [];
+    const add = (name, group, hint = "") => {
+      const k = name.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      rows.push({ name, group, hint, count: uses(name) });
+    };
+    customVars.forEach((n) => add(n, "custom"));
+    [...new Set([...bodyVars.keys(), ...hfVars.keys()])].sort((a, b) => a.localeCompare(b))
+      .forEach((n) => add(n, "document"));
+    BUILTIN_VARS.forEach((b) => add(b.name, "builtin", b.hint));
+    const q = varQuery.trim().toLowerCase();
+    return q ? rows.filter((r) => r.name.toLowerCase().includes(q)) : rows;
+  }, [customVars, bodyVars, hfVars, varQuery]);
+  const addVariable = (e) => {
+    e?.preventDefault();
+    const n = newVar.trim().replace(/\s+/g, " ");
+    if (!n) { setVarErr("Enter a name."); return; }
+    if (/[${}]/.test(n)) { setVarErr("Leave out $, { and }: they're added for you."); return; }
+    if (n.length > MAX_VAR_LEN) { setVarErr(`Use at most ${MAX_VAR_LEN} characters.`); return; }
+    const all = [...customVars, ...BUILTIN_VARS.map((b) => b.name)];
+    if (all.some((v) => v.toLowerCase() === n.toLowerCase())) { setVarErr("That variable is already in the list."); return; }
+    setCustomVars((v) => [...v, n]);
+    setNewVar("");
+    setVarErr(null);
+  };
+  /* Removing a variable from the list leaves its uses in the document alone. */
+  const removeVariable = (n) => setCustomVars((v) => v.filter((x) => x !== n));
 
   /* ── table of contents ── a live block, rebuilt from the headings by measure(). */
   const insertToc = () => {
@@ -5132,6 +5329,7 @@ export default function WordDocumentEditor() {
     ensureParaAfterTables(el);
     wrapLoosePictures(el); // a picture straight in the band root needs a paragraph to be exported
     computeTableSums(el);
+    requestAnimationFrame(paintVariableHighlights);
     layoutTabs(el);
     hfSlot(hfActive.zone, hfActive.slot)[1](el.innerHTML);
     setDirty(true);
@@ -5914,24 +6112,74 @@ html,body{margin:0;padding:0;background:#fff}
         {rail && (
           <aside className="kwx-rail">
             <div className="kwx-rail-h">
-              <span className="kwx-micro">Outline</span>
+              <div className="kwx-rail-tabs" role="tablist" aria-label="Side panel">
+                {[["outline", "Outline"], ["variables", "Variables"]].map(([k, label]) => (
+                  <button key={k} type="button" role="tab" aria-selected={railTab === k} className={railTab === k ? "on" : ""}
+                    onMouseDown={(e) => e.preventDefault()} onClick={() => setRailTab(k)}>{label}</button>
+                ))}
+              </div>
               <button className="kwx-t" title="Hide panel" onClick={() => setRail(false)} style={{ width: 22, height: 22 }}>
                 <PanelLeftClose size={13} />
               </button>
             </div>
-            <div className="kwx-outline">
-              {outline.length === 0 ? (
-                <p className="kwx-empty">Headings you add will appear here, and jump you to them.</p>
-              ) : (
-                outline.map((h) => (
-                  <button key={h.id} className={`kwx-o ${h.level}`}
-                    onClick={() => document.getElementById(h.id)?.scrollIntoView({ block: "center", behavior: "smooth" })}>
-                    {h.text || "Untitled heading"}
-                  </button>
-                ))
-              )}
-            </div>
-            <div className="kwx-setup">
+            {railTab === "outline" ? (
+              <div className="kwx-outline">
+                {outline.length === 0 ? (
+                  <p className="kwx-empty">Headings you add will appear here, and jump you to them.</p>
+                ) : (
+                  outline.map((h) => (
+                    <button key={h.id} className={`kwx-o ${h.level}`}
+                      onClick={() => document.getElementById(h.id)?.scrollIntoView({ block: "center", behavior: "smooth" })}>
+                      {h.text || "Untitled heading"}
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : (
+              <div className="kwx-vars" role="tabpanel" aria-label="Variables">
+                <input className="kwx-var-in" type="search" placeholder="Search variables" aria-label="Search variables"
+                  value={varQuery} onChange={(e) => setVarQuery(e.target.value)} />
+                <p className="kwx-var-hint">Click a variable to insert it at the cursor. It takes the formatting of the text around it.</p>
+                <div className="kwx-var-list">
+                  {[["custom", "Your variables"], ["document", "In this document"], ["builtin", "Built-in"]].map(([g, title]) => {
+                    const rows = varRows.filter((r) => r.group === g);
+                    if (!rows.length) return null;
+                    return (
+                      <div key={g} className="kwx-var-group">
+                        <div className="kwx-var-gh">{title}</div>
+                        {rows.map((r) => (
+                          <div key={r.name} className="kwx-var-row">
+                            <button type="button" className="kwx-var-item" onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => insertVariable(r.name)} title={r.hint ? `${r.hint}. Click to insert ${varToken(r.name)}` : `Insert ${varToken(r.name)}`}>
+                              <span className="kwx-var-name">{r.name}</span>
+                              <code className="kwx-var-tok">{varToken(r.name)}</code>
+                              {r.count > 0 && <span className="kwx-var-n" title={`Used ${r.count} time${r.count === 1 ? "" : "s"}`}>{r.count}</span>}
+                            </button>
+                            {g === "custom" && (
+                              <button type="button" className="kwx-var-x" title={`Remove "${r.name}" from the list`} aria-label={`Remove ${r.name}`}
+                                onMouseDown={(e) => e.preventDefault()} onClick={() => removeVariable(r.name)}><X size={12} /></button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                  {varRows.length === 0 && <p className="kwx-empty">No variables match “{varQuery}”.</p>}
+                </div>
+                <form className="kwx-var-add" onSubmit={addVariable} noValidate>
+                  <label className="kwx-var-gh" htmlFor="kwx-newvar">Add a variable</label>
+                  <div className="kwx-var-addrow">
+                    <input id="kwx-newvar" className="kwx-var-in" placeholder="e.g. Invoice number" maxLength={MAX_VAR_LEN}
+                      value={newVar} aria-invalid={!!varErr} aria-describedby={varErr ? "kwx-newvar-err" : undefined}
+                      onChange={(e) => { setNewVar(e.target.value); if (varErr) setVarErr(null); }} />
+                    <button type="submit" className="kwx-btn solid kwx-var-addbtn">Add</button>
+                  </div>
+                  {varErr && <p className="kwx-var-err" id="kwx-newvar-err">{varErr}</p>}
+                </form>
+              </div>
+            )}
+            {/* Page setup sits under the Outline tab; the Variables tab gets the full height. */}
+            {railTab === "outline" && (<div className="kwx-setup">
               <span className="kwx-micro">Page setup</span>
               <label className="kwx-row">
                 <span>Size</span>
@@ -6061,7 +6309,7 @@ html,body{margin:0;padding:0;background:#fff}
                   <input type="checkbox" checked={evenOdd} onChange={(e) => { setHfActive(null); setEvenOdd(e.target.checked); }} />
                 </label>
               )}
-            </div>
+            </div>)}
           </aside>
         )}
 
