@@ -35,6 +35,22 @@ docker compose -f docker-compose.prod.yml ps                  # app should be "h
 curl -s https://APP_DOMAIN/actuator/health/readiness           # {"status":"UP"}
 ```
 
+### No domain yet: a test deployment on the server's IP
+
+With only an IP address there's no certificate, so the site runs over plain HTTP. Set this in `.env`:
+
+```
+APP_DOMAIN=http://<server IP>
+APP_AUTH_COOKIE_SECURE=false
+```
+
+Without the second line, browsers won't keep the sign-in cookie over HTTP, and everyone is signed out on each reload.
+
+Over plain HTTP everything, passwords included, crosses the network unencrypted, so use this for testing only. When a domain points at the server:
+1. set `APP_DOMAIN=docs.example.com`;
+2. remove `APP_AUTH_COOKIE_SECURE`;
+3. run `up -d` again. Caddy gets the certificate itself.
+
 ## 2. Settings
 
 The `prod` profile takes everything from environment variables and **has no defaults for secrets**. If a required one is missing, the app refuses to start and names it ("Missing required production settings: …").
@@ -45,6 +61,7 @@ The `prod` profile takes everything from environment variables and **has no defa
 | `DB_USERNAME`, `DB_PASSWORD` | yes | Database login. Use a long random password: `openssl rand -base64 32`. |
 | `APP_JWT_SECRET` | yes | Signs access tokens; at least 32 random bytes (`openssl rand -base64 48`). Changing it signs everyone out of their current access token; their refresh cookies get them a new one. |
 | `APP_CORS_ORIGINS` | no | Only if the editor is also served from another origin. Same-origin needs nothing. Never `*`. |
+| `APP_AUTH_COOKIE_SECURE` | no | Default `true`. Set `false` only for a plain-HTTP test deployment (see §1). |
 | `DB_POOL_SIZE` | no | Database connections (default 10) |
 | `APP_STATIC_DIR` | set by the image | Where the built editor is (`file:/app/public/`) |
 | `SERVER_PORT` | no | Default 8080 |

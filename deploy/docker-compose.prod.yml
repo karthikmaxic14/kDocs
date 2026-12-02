@@ -35,6 +35,9 @@ services:
       APP_JWT_SECRET: ${APP_JWT_SECRET}
       # Only if the editor is served from another origin as well:
       APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-}
+      # Keep true. false only for a plain-HTTP test deployment (no domain, no HTTPS):
+      # browsers drop Secure cookies over http, which signs people out on every reload.
+      APP_AUTH_COOKIE_SECURE: ${APP_AUTH_COOKIE_SECURE:-true}
 
   proxy:
     image: caddy:2
