@@ -2,6 +2,7 @@ package com.karthikdocs.generation;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import jakarta.validation.Valid;
@@ -11,6 +12,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import tools.jackson.databind.JsonNode;
 
 public final class GenerationDtos {
 
@@ -46,6 +48,30 @@ public final class GenerationDtos {
   public record GenerationResponse(UUID id, UUID workspaceId, UUID documentId, String documentName, String name,
       String status, int total, int done, List<GeneratedFile> files, long sizeBytes, String error,
       Instant createdAt, Instant startedAt, Instant finishedAt, Instant expiresAt) {}
+
+  /**
+   * A job sent through the API with data instead of laid-out pages: the server lays the
+   * template out for each record, as the editor would.
+   *
+   * @param templateId the document to fill in
+   * @param records    one object per document: {"Client": "Acme", "Invoice number": 1001, …}; nested objects
+   *                   become dotted names ("client.name")
+   * @param fileName   file names, with fields: "Invoice ${Invoice number} - ${Client}" (default: the document's name
+   *                   and its first field)
+   * @param name       the job's name (default: "<document> (N documents)")
+   * @param fields     a field → the record key that fills it, where the names differ (otherwise matched by name,
+   *                   ignoring case, spaces and punctuation)
+   */
+  public record DataRequest(
+      @NotNull UUID templateId,
+      @NotNull JsonNode records,
+      @Size(max = 200) String fileName,
+      @Size(max = 200) String name,
+      @Size(max = 200) Map<String, String> fields) {}
+
+  /** What the layout page is given for an API job: the template's draft and the data, as the editor reads it. */
+  public record LayoutJob(String content, Map<String, Object> data, String fileName, String name,
+      Map<String, String> fields, int maxRecords) {}
 
   public record GenerationPage(List<GenerationResponse> items, int page, int size, long total) {}
 }

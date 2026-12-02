@@ -1,9 +1,12 @@
 package com.karthikdocs.generation;
 
 import java.nio.charset.StandardCharsets;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.UUID;
 
+import com.karthikdocs.generation.GenerationDtos.DataRequest;
 import com.karthikdocs.generation.GenerationDtos.GenerateRequest;
 import com.karthikdocs.generation.GenerationDtos.GenerationPage;
 import com.karthikdocs.generation.GenerationDtos.GenerationResponse;
@@ -26,13 +29,20 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestPart;
+import org.springframework.web.multipart.MultipartFile;
+import com.karthikdocs.common.error.ApiException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.json.JsonMapper;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 /**
  * Generation jobs: PDF files made in the background from a document and rows of data.
  *
- * POST   /documents/{id}/generations            queue a job (202); the body may be gzip-compressed
+ * POST   /documents/{id}/generations            queue a job of laid-out pages (the editor; 202); may be gzip-compressed
+ * POST   /generations                           queue a job from data (the API; 202): a template id and either
+ *                                                JSON records, or a data file (multipart: Excel, CSV or JSON)
  * GET    /generations?workspaceId=…             your jobs in a workspace, newest first
  * GET    /generations/{jobId}                   one job: status, progress, files
  * GET    /generations/{jobId}/file              all its PDFs as one ZIP
@@ -45,16 +55,47 @@ public class GenerationController {
 
   private final GenerationService generations;
   private final CurrentUser currentUser;
+  private final JsonMapper json;
 
-  public GenerationController(GenerationService generations, CurrentUser currentUser) {
+  public GenerationController(GenerationService generations, CurrentUser currentUser, JsonMapper json) {
     this.generations = generations;
     this.currentUser = currentUser;
+    this.json = json;
   }
 
   @PostMapping("/documents/{documentId}/generations")
   public ResponseEntity<GenerationResponse> submit(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID documentId,
       @Valid @RequestBody GenerateRequest req) {
     GenerationResponse job = generations.submit(currentUser.id(jwt), documentId, req);
+    return ResponseEntity.status(HttpStatus.ACCEPTED).header(HttpHeaders.LOCATION, "/api/v1/generations/" + job.id()).body(job);
+  }
+
+  /** From data, as JSON: {"templateId": "…", "records": [{…}, …], "fileName"?, "name"?, "fields"?}. */
+  @PostMapping(path = "/generations", consumes = MediaType.APPLICATION_JSON_VALUE)
+  public ResponseEntity<GenerationResponse> submitData(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody DataRequest req) {
+    return accepted(generations.submitData(currentUser.id(jwt), req));
+  }
+
+  /** From a data file, as multipart/form-data: templateId, file, and optionally sheet, fileName, name, fields (JSON). */
+  @PostMapping(path = "/generations", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+  public ResponseEntity<GenerationResponse> submitDataFile(@AuthenticationPrincipal Jwt jwt, @RequestParam UUID templateId,
+      @RequestPart("file") MultipartFile file, @RequestParam(required = false) String sheet,
+      @RequestParam(required = false) String fileName, @RequestParam(required = false) String name,
+      @RequestParam(required = false) String fields) throws IOException {
+    Map<String, String> map = null;
+    if (fields != null && !fields.isBlank()) {
+      try {
+        map = json.readValue(fields, new TypeReference<Map<String, String>>() {});
+      } catch (RuntimeException e) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "fields_invalid",
+            "fields must be JSON mapping a field to a column: {\"Client\": \"Customer name\"}.");
+      }
+    }
+    return accepted(generations.submitDataFile(currentUser.id(jwt), templateId, file.getOriginalFilename(), file.getBytes(),
+        sheet, fileName, name, map));
+  }
+
+  private static ResponseEntity<GenerationResponse> accepted(GenerationResponse job) {
     return ResponseEntity.status(HttpStatus.ACCEPTED).header(HttpHeaders.LOCATION, "/api/v1/generations/" + job.id()).body(job);
   }
 

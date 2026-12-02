@@ -3630,7 +3630,7 @@ const Drop =({ id, open, setOpen, title, children, items, onOpen }) => (
    - onNewDocument: if given, the New button calls it instead of clearing this document.
    The draft itself (the JSON string) is passed through untouched. Load happens
    once, when the editor mounts: to open another document, remount it (key={docId}). */
-export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null, onNewDocument = null, generator = null } = {}) {
+export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v1", onSaveState = null, onNewDocument = null, generator = null, onAutomationReady = null } = {}) {
   const deskRef = useRef(null);
   const editRef = useRef(null);
   const fileRef = useRef(null);
@@ -4222,8 +4222,23 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
         document.execCommand("defaultParagraphSeparator", false, "p");
       } catch { /* older engines */ }
       measure();
+      setBooted(true);
     })();
   }, [measure]);
+  /* onAutomationReady({ generate }): once the document is loaded and laid out (fonts in, layout
+     settled), a host with no one at the screen can drive generation — see automate(). */
+  const [booted, setBooted] = useState(false);
+  useEffect(() => {
+    if (!booted || !onAutomationReady) return;
+    let off = false;
+    (async () => {
+      try { await document.fonts?.ready; } catch { /* fonts API unavailable */ }
+      measure();
+      for (let i = 0; i < 4; i++) await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (!off) onAutomationReady({ generate: (job) => automateRef.current(job) });
+    })();
+    return () => { off = true; };
+  }, [booted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { measure(); }, [pageSize, margin, measure]);
   /* A page-border change is an edit: keep it in the draft. Compared with the
@@ -6035,15 +6050,16 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     () => autoMatch(genVars, genData.columns || [], BUILTIN_VARS.map((b) => b.name), gen.mapping),
     [genVars, genData, gen.mapping]);
   /* File names: the document's name and the variable filled from the leftmost used column, e.g. "Invoice - ${Client}". */
-  const genDefaultPattern = useMemo(() => {
-    const cols = genData.columns || [];
+  const defaultPatternFor = (cols, mapping) => {
     let best = null, at = Infinity;
-    Object.entries(genMapping).forEach(([v, m]) => {
+    Object.entries(mapping).forEach(([v, m]) => {
       const i = m.kind === "column" ? cols.indexOf(m.column) : -1;
       if (i >= 0 && i < at) { at = i; best = v; }
     });
     return best ? `${safeName()} - ${varToken(best)}` : safeName();
-  }, [genData, genMapping, name]); // eslint-disable-line react-hooks/exhaustive-deps
+  };
+  const genDefaultPattern = useMemo(() => defaultPatternFor(genData.columns || [], genMapping),
+    [genData, genMapping, name]); // eslint-disable-line react-hooks/exhaustive-deps
   const genPattern = gen.pattern ?? genDefaultPattern;
   const openGenerate = () => {
     setMenu(false);
@@ -6119,6 +6135,74 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
       name: n === 1 ? `${safeName()} - ${records[0].label}`.replace(/[^\w\-. ]+/g, "").trim() : `${safeName()} (${n} documents)`,
     });
   };
+  /* Laid-out records → the job the server prints: fonts and pictures sent once (kd-asset:N),
+     one file name per record from the pattern. */
+  const packJob = async (laid, pattern, jobName = null) => {
+    const assets = [], seen = new Map();
+    const addAsset = (url) => {
+      if (!seen.has(url)) { seen.set(url, assets.length); assets.push(url); }
+      return `kd-asset:${seen.get(url)}`;
+    };
+    const head = await printHead(pw, ph, addAsset);
+    const taken = new Set();
+    const records = laid.map((r) => ({
+      fileName: fileNameFor(pattern, r.values, taken, `${safeName()} ${r.index + 1}`),
+      body: shareDataUrls(`<div class="kwx">${sheetsHtml(r.html, pw, ph)}</div>`, addAsset),
+    }));
+    const n = records.length;
+    return { name: jobName || `${safeName()} (${n} ${n === 1 ? "document" : "documents"})`, width: pw, height: ph, head, assets, records };
+  };
+  /* Generation driven from outside, with no one at the screen (the server's layout page,
+     for the API): data → rows → matched to the variables → laid out → the same job the
+     Generate button sends. Problems with the data are thrown as { userError }. */
+  const automate = async ({ data, fileName = null, fields = null, name: jobName = null, maxRecords = 500 } = {}) => {
+    const fail = (userError) => { throw { userError }; };
+    let parsed;
+    if (data?.kind === "xlsx") {
+      const bin = atob(String(data.base64 || ""));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const wb = readXlsx(bytes);
+      if (wb.error) fail(wb.error);
+      const hasData = (s) => s.rows.filter((row) => row.some((c) => String(c).trim())).length >= 2;
+      let sheet;
+      if (data.sheet !== undefined && data.sheet !== null && data.sheet !== "") {
+        sheet = wb.sheets.find((s) => s.name.toLowerCase() === String(data.sheet).toLowerCase())
+          || (/^\d+$/.test(String(data.sheet)) ? wb.sheets[+data.sheet - 1] : null);
+        if (!sheet) fail(`The workbook has no sheet "${data.sheet}". Its sheets: ${wb.sheets.map((s) => s.name).join(", ")}.`);
+      } else sheet = wb.sheets.find(hasData) || wb.sheets[0];
+      parsed = recordsFromTable(sheet?.rows || [], { maxRecords });
+    } else {
+      parsed = parseRecords(data?.text ?? "", { maxRecords });
+    }
+    if (parsed.error) fail(parsed.error);
+    if (!parsed.rows?.length) fail("The data has no records.");
+    if (parsed.truncated) fail(`The data has ${parsed.truncated} records; at most ${maxRecords} can be generated in one job.`);
+    const columns = parsed.columns;
+    const builtinNames = BUILTIN_VARS.map((b) => b.name);
+    const chosen = {};
+    for (const [v, col] of Object.entries(fields || {})) {
+      if (!columns.includes(col)) fail(`The data has no column "${col}" (given for \${${v}}). Its columns: ${columns.join(", ")}.`);
+      chosen[v] = { kind: "column", column: col };
+    }
+    const mapping = autoMatch(templateVarNames(), columns, builtinNames, chosen);
+    const missing = Object.entries(mapping).filter(([, m]) => m.kind === "none").map(([v]) => v);
+    if (missing.length) {
+      fail(`No column in the data for ${missing.map((v) => `\${${v}}`).join(", ")}. Add ${missing.length === 1 ? "that column" : "those columns"} (named like the field), or say which column to use in "fields".`);
+    }
+    const builtins = builtinValues();
+    clearPicture();
+    const laid = [];
+    for (let i = 0; i < parsed.rows.length; i++) {
+      const values = recordValues(parsed.rows[i], mapping, builtins);
+      const snap = await snapshotPages(values);
+      if (!snap) fail("The document couldn't be laid out.");
+      laid.push({ index: i, values, html: snap.html });
+    }
+    return packJob(laid, fileName || defaultPatternFor(columns, mapping), jobName);
+  };
+  const automateRef = useRef(automate);
+  automateRef.current = automate;
   /* Separate PDF files, made on the server as a background job: lay every record out here,
      send the pages (fonts and pictures once, shared, compressed), and that's it. The job
      shows up under Generated files, with its PDFs when it's done; this tab can be closed. */
@@ -6131,21 +6215,11 @@ export default function WordDocumentEditor({ storage = null, docKey = "kwx-doc-v
     };
     try {
       setGenRun({ phase: "pack", done: 0, total: laid.length });
-      const assets = [], seen = new Map();
-      const addAsset = (url) => {
-        if (!seen.has(url)) { seen.set(url, assets.length); assets.push(url); }
-        return `kd-asset:${seen.get(url)}`;
-      };
-      const head = await printHead(pw, ph, addAsset);
-      const taken = new Set();
-      const records = laid.map((r) => ({
-        fileName: fileNameFor(genPattern, r.values, taken, `${safeName()} ${r.index + 1}`),
-        body: shareDataUrls(`<div class="kwx">${sheetsHtml(r.html, pw, ph)}</div>`, addAsset),
-      }));
-      const n = records.length;
+      const payload = await packJob(laid, genPattern);
+      const n = payload.records.length;
       if (genCancel.current) throw Object.assign(new Error("cancelled"), { cancelled: true });
       setGenRun({ phase: "upload", done: n, total: n });
-      const job = await generator.submit({ name: `${safeName()} (${n} ${n === 1 ? "document" : "documents"})`, width: pw, height: ph, head, assets, records });
+      const job = await generator.submit(payload);
       setGenRun(null);
       setGenQueued({ id: job.id, total: n, name: job.name });
       setNote(`Sent: ${n} PDF ${n === 1 ? "file is" : "files are"} being made on the server.`);

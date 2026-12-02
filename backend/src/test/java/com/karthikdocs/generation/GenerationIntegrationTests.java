@@ -61,6 +61,7 @@ class GenerationIntegrationTests {
 
   /** The fake renderer: "FAIL-ME" in the HTML → 500; SLOW-ME → waits a moment. */
   static final HttpServer fakeRenderer;
+  static volatile JsonNode lastLayout;
 
   static {
     try {
@@ -80,6 +81,44 @@ class GenerationIntegrationTests {
         byte[] out = fail ? "{\"error\":\"render failed\"}".getBytes(StandardCharsets.UTF_8)
             : ("%PDF-fake " + body.get("width").asDouble() + "x" + body.get("height").asDouble() + " " + html).getBytes(StandardCharsets.UTF_8);
         ex.sendResponseHeaders(fail ? 500 : 200, out.length);
+        ex.getResponseBody().write(out);
+        ex.close();
+      });
+      /* The fake layout page: one record per row it was given, its HTML naming what it got. */
+      fakeRenderer.createContext("/layout", ex -> {
+        JsonNode job = JSON.readTree(ex.getRequestBody().readAllBytes());
+        lastLayout = job;
+        JsonNode data = job.get("data");
+        String text = data.path("text").asString("");
+        byte[] out;
+        int status = 200;
+        if (text.contains("BAD-DATA")) {
+          status = 422;
+          out = "{\"error\":\"No column in the data for ${Due date}.\"}".getBytes(StandardCharsets.UTF_8);
+        } else {
+          ObjectNode res = JSON.createObjectNode();
+          ObjectNode ok = res.putObject("ok");
+          String name = job.path("name").isString() ? job.get("name").asString() : "Invoice (laid out)";
+          ok.put("name", name).put("width", 794).put("height", 1123).put("head", "<style></style>");
+          ok.putArray("assets");
+          ArrayNode recs = ok.putArray("records");
+          if (data.get("kind").asString().equals("xlsx")) {
+            for (int i = 1; i <= 3; i++) recs.addObject().put("fileName", "Sheet row " + i)
+                .put("body", "<p>xlsx " + data.path("sheet").asString("first") + " row " + i + " bytes " + data.get("base64").asString().length() + "</p>");
+          } else {
+            JsonNode rows = text.startsWith("[") ? JSON.readTree(text) : null;
+            int n = rows != null ? rows.size() : (int) text.lines().count() - 1;
+            for (int i = 0; i < n; i++) {
+              String values = rows != null ? JSON.writeValueAsString(rows.get(i)) : text.lines().skip(i + 1).findFirst().orElse("");
+              recs.addObject().put("fileName", "Record " + (i + 1))
+                  .put("body", "<p>" + values + " pattern=" + job.path("fileName").asString("-") + " fields=" + job.path("fields")
+                      + " template=" + (job.get("content").asString().contains("\"name\"") ? "yes" : "no") + "</p>");
+            }
+          }
+          out = JSON.writeValueAsBytes(res);
+        }
+        ex.getResponseHeaders().add("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, out.length);
         ex.getResponseBody().write(out);
         ex.close();
       });
@@ -316,6 +355,116 @@ class GenerationIntegrationTests {
     assertThat(call("DELETE", "/api/v1/generations/" + id, a.token(), null).status()).isEqualTo(204);
     assertThat(call("GET", "/api/v1/generations/" + id, a.token(), null).status()).isEqualTo(404);
     assertThat(dir).doesNotExist();
+  }
+
+  // ── from data (the API) ───────────────────────────────────────────
+
+  private Res multipart(String token, Map<String, String> fields, String fileName, byte[] file) throws Exception {
+    String boundary = "kd" + UUID.randomUUID();
+    ByteArrayOutputStream body = new ByteArrayOutputStream();
+    for (Map.Entry<String, String> e : fields.entrySet()) {
+      body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + e.getKey() + "\"\r\n\r\n" + e.getValue() + "\r\n")
+          .getBytes(StandardCharsets.UTF_8));
+    }
+    if (file != null) {
+      body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fileName
+          + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+      body.write(file);
+      body.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+    body.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+    HttpRequest req = HttpRequest.newBuilder(URI.create("http://localhost:" + env.getProperty("local.server.port") + "/api/v1/generations"))
+        .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+        .header("Authorization", "Bearer " + token)
+        .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())).build();
+    HttpResponse<byte[]> r = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+    String raw = new String(r.body(), StandardCharsets.UTF_8);
+    return new Res(r.statusCode(), raw.isBlank() ? null : JSON.readTree(raw), raw, r);
+  }
+
+  @Test
+  void jsonRecordsAndATemplateIdMakeAJob() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    Res r = call("POST", "/api/v1/generations", a.token(), "{\"templateId\":\"" + doc + "\",\"records\":["
+        + "{\"Invoice number\":1001,\"Client\":\"Acme\",\"client\":{\"city\":\"Pune\"}},{\"Invoice number\":1002,\"Client\":\"Bharat & Co\"}],"
+        + "\"fileName\":\"Invoice ${Invoice number}\",\"fields\":{\"City\":\"client.city\"}}");
+    assertThat(r.status()).as(r.raw).isEqualTo(202);
+    assertThat(r.response().headers().firstValue("Location")).hasValue("/api/v1/generations/" + r.body().get("id").asString());
+    assertThat(r.body().get("status").asString()).isEqualTo("QUEUED");
+    assertThat(r.body().get("total").asInt()).isEqualTo(2);
+    assertThat(r.body().get("name").asString()).isEqualTo("Invoice (2 documents)");
+
+    JsonNode done = waitFor(a, r.body().get("id").asString());
+    assertThat(done.get("status").asString()).as(done.toString()).isEqualTo("DONE");
+    assertThat(done.get("total").asInt()).isEqualTo(2);
+    assertThat(done.get("files").get(0).get("name").asString()).isEqualTo("Record 1.pdf");
+    Res pdf = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/files/0", a.token(), null);
+    assertThat(pdf.raw).startsWith("%PDF-fake 794.0x1123.0").contains("Acme").contains("pattern=Invoice ${Invoice number}")
+        .contains("\"City\":\"client.city\"").contains("template=yes");
+    assertThat(lastLayout.get("maxRecords").asInt()).isEqualTo(20);
+    /* The data, the laid-out input: both gone once the job is done. */
+    Path dir = STORAGE.resolve(jdbc.queryForObject("select storage_dir from generation_jobs where id = ?::uuid", String.class,
+        done.get("id").asString()));
+    assertThat(dir.resolve(GenerationService.DATA)).doesNotExist();
+    assertThat(dir.resolve(GenerationService.INPUT)).doesNotExist();
+  }
+
+  @Test
+  void aDataFileAndATemplateIdMakeAJob() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    byte[] xlsx = "PK\u0003\u0004 a pretend workbook".getBytes(StandardCharsets.ISO_8859_1);
+    Res r = multipart(a.token(), Map.of("templateId", doc.toString(), "sheet", "March", "name", "March invoices"), "invoices.xlsx", xlsx);
+    assertThat(r.status()).as(r.raw).isEqualTo(202);
+    assertThat(r.body().get("total").asInt()).isZero();                    // known once laid out
+    JsonNode done = waitFor(a, r.body().get("id").asString());
+    assertThat(done.get("status").asString()).as(done.toString()).isEqualTo("DONE");
+    assertThat(done.get("total").asInt()).isEqualTo(3);
+    assertThat(done.get("name").asString()).isEqualTo("March invoices");
+    Res pdf = call("GET", "/api/v1/generations/" + done.get("id").asString() + "/files/2", a.token(), null);
+    assertThat(pdf.raw).contains("xlsx March row 3");
+
+    Res csv = multipart(a.token(), Map.of("templateId", doc.toString(), "fields", "{\"Client\":\"Customer\"}"), "rows.csv",
+        "Invoice number,Customer\n1,A\n2,B\n".getBytes(StandardCharsets.UTF_8));
+    assertThat(csv.status()).as(csv.raw).isEqualTo(202);
+    JsonNode csvDone = waitFor(a, csv.body().get("id").asString());
+    assertThat(csvDone.get("total").asInt()).isEqualTo(2);
+    assertThat(lastLayout.get("data").get("kind").asString()).isEqualTo("text");
+    assertThat(lastLayout.get("fields").get("Client").asString()).isEqualTo("Customer");
+  }
+
+  @Test
+  void dataProblemsFailTheJobWithTheReason_andBadDataRequestsAreRefused() throws Exception {
+    Account a = signUp();
+    UUID doc = createDoc(a);
+    Res r = multipart(a.token(), Map.of("templateId", doc.toString()), "rows.csv", "Client\nBAD-DATA\n".getBytes(StandardCharsets.UTF_8));
+    JsonNode failed = waitFor(a, r.body().get("id").asString());
+    assertThat(failed.get("status").asString()).isEqualTo("FAILED");
+    assertThat(failed.get("error").asString()).isEqualTo("No column in the data for ${Due date}.");
+
+    String t = "{\"templateId\":\"" + doc + "\",\"records\":";
+    assertThat(call("POST", "/api/v1/generations", a.token(), t + "[]}").body().get("code").asString()).isEqualTo("records_invalid");
+    assertThat(call("POST", "/api/v1/generations", a.token(), t + "[1,2]}").body().get("code").asString()).isEqualTo("records_invalid");
+    assertThat(call("POST", "/api/v1/generations", a.token(), t + "{\"a\":1}}").body().get("code").asString()).isEqualTo("records_invalid");
+    StringBuilder many = new StringBuilder("[");
+    for (int i = 0; i < 21; i++) many.append(i == 0 ? "" : ",").append("{\"n\":").append(i).append("}");
+    assertThat(call("POST", "/api/v1/generations", a.token(), t + many + "]}").body().get("code").asString()).isEqualTo("too_many_records");
+    assertThat(call("POST", "/api/v1/generations", a.token(), "{\"records\":[{\"a\":1}]}").status()).isEqualTo(400);
+    assertThat(multipart(a.token(), Map.of("templateId", doc.toString()), "old.xls", new byte[] {1, 2, 3}).body().get("code").asString())
+        .isEqualTo("data_unsupported");
+    assertThat(multipart(a.token(), Map.of("templateId", doc.toString()), "scan.pdf", "%PDF".getBytes(StandardCharsets.UTF_8))
+        .body().get("code").asString()).isEqualTo("data_unsupported");
+    assertThat(multipart(a.token(), Map.of("templateId", doc.toString(), "fields", "not json"), "a.csv", "a\n1\n".getBytes(StandardCharsets.UTF_8))
+        .body().get("code").asString()).isEqualTo("fields_invalid");
+    assertThat(multipart(a.token(), Map.of("templateId", doc.toString()), null, null).status()).isEqualTo(400);
+
+    /* Someone else's template: as if it didn't exist. */
+    Account b = signUp();
+    assertThat(call("POST", "/api/v1/generations", b.token(), t + "[{\"a\":1}]}").status()).isEqualTo(404);
+    assertThat(multipart(b.token(), Map.of("templateId", doc.toString()), "a.csv", "a\n1\n".getBytes(StandardCharsets.UTF_8)).status())
+        .isEqualTo(404);
+    assertThat(jdbc.queryForObject("select count(*) from generation_jobs where created_by = ?", Integer.class, b.userId())).isZero();
   }
 
   // ── limits, failures, restarts, expiry ────────────────────────────

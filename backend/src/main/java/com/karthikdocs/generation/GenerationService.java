@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.ResultSet;
@@ -15,9 +16,12 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -30,10 +34,12 @@ import java.util.zip.ZipOutputStream;
 import com.karthikdocs.common.error.ApiException;
 import com.karthikdocs.document.DocumentService;
 import com.karthikdocs.document.DocumentService.DocumentAccess;
+import com.karthikdocs.generation.GenerationDtos.DataRequest;
 import com.karthikdocs.generation.GenerationDtos.GenerateRequest;
 import com.karthikdocs.generation.GenerationDtos.GeneratedFile;
 import com.karthikdocs.generation.GenerationDtos.GenerationPage;
 import com.karthikdocs.generation.GenerationDtos.GenerationResponse;
+import com.karthikdocs.generation.GenerationDtos.LayoutJob;
 import com.karthikdocs.generation.GenerationDtos.RecordInput;
 import com.karthikdocs.permission.PermissionService;
 import com.karthikdocs.workspace.WorkspaceRole;
@@ -49,16 +55,20 @@ import tools.jackson.databind.json.JsonMapper;
  * done in the background by {@link GenerationWorker}.
  *
  * Files live under {@code storage-dir/yyyy/mm/dd/<job id>/}: the upload (input.json.gz,
- * deleted when the job ends) and the PDFs. Only the person who made a job can see it.
+ * deleted when the job ends; data.json.gz for an API job, until it is laid out) and the PDFs. Only the person who made a job can see it.
  */
 @Service
 public class GenerationService {
+
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GenerationService.class);
 
   /** kd-asset:N in the HTML → assets[N]. */
   static final Pattern ASSET_REF = Pattern.compile("kd-asset:(\\d{1,6})");
   private static final Pattern DATA_URL_HEAD = Pattern.compile("^data:[\\w.+-]+/[\\w.+-]+(;[\\w.+-]+=[\\w.+-]+)*(;base64)?$");
   private static final DateTimeFormatter DAY_DIR = DateTimeFormatter.ofPattern("yyyy/MM/dd").withZone(ZoneOffset.UTC);
   static final String INPUT = "input.json.gz";
+  /** An API job's data, until the worker has laid it out into {@link #INPUT}. */
+  static final String DATA = "data.json.gz";
 
   private final JdbcTemplate jdbc;
   private final JsonMapper json;
@@ -82,6 +92,72 @@ public class GenerationService {
   public GenerationResponse submit(UUID userId, UUID documentId, GenerateRequest req) {
     DocumentAccess doc = documents.requireAccess(userId, documentId, WorkspaceRole.VIEWER);
     validate(req);
+    return queue(userId, doc, INPUT, req, safeFileName(req.name(), "Documents"), req.records().size());
+  }
+
+  /** An API job with records as JSON: one object per document. */
+  public GenerationResponse submitData(UUID userId, DataRequest req) {
+    DocumentAccess doc = documents.requireAccess(userId, req.templateId(), WorkspaceRole.VIEWER);
+    JsonNode records = req.records();
+    if (records == null || !records.isArray() || records.isEmpty()) {
+      throw bad("records_invalid", "records must be a list of objects, one per document: [{\"Client\": \"Acme\"}, …].");
+    }
+    for (JsonNode r : records) {
+      if (!r.isObject()) throw bad("records_invalid", "Each record must be an object of field names and values.");
+    }
+    if (records.size() > props.maxRecords()) {
+      throw bad("too_many_records", "At most " + props.maxRecords() + " documents can be generated in one job.");
+    }
+    String text = json.writeValueAsString(records);
+    if (text.length() > props.maxDataBytes()) throw dataTooLarge();
+    return queueData(userId, doc, Map.of("kind", "text", "text", text), req.fileName(), req.name(), req.fields(), records.size());
+  }
+
+  /** An API job with a data file: Excel (.xlsx), CSV / TSV, or JSON. */
+  public GenerationResponse submitDataFile(UUID userId, UUID templateId, String fileName, byte[] bytes, String sheet,
+      String namePattern, String name, Map<String, String> fields) {
+    DocumentAccess doc = documents.requireAccess(userId, templateId, WorkspaceRole.VIEWER);
+    if (bytes == null || bytes.length == 0) throw bad("data_missing", "Send the data file as the \"file\" part.");
+    if (bytes.length > props.maxDataBytes()) throw dataTooLarge();
+    String lower = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+    int dot = lower.lastIndexOf('.');
+    String ext = dot < 0 ? "" : lower.substring(dot);
+    boolean zip = bytes.length > 3 && bytes[0] == 'P' && bytes[1] == 'K';
+    Map<String, Object> data = new HashMap<>();
+    if (ext.equals(".xls")) {
+      throw bad("data_unsupported", "Older Excel files (.xls) can't be read. Save the sheet as .xlsx or CSV.");
+    } else if (zip || ext.equals(".xlsx") || ext.equals(".xlsm")) {
+      if (!zip) throw bad("data_unsupported", "This file isn't an Excel workbook (.xlsx).");
+      data.put("kind", "xlsx");
+      data.put("base64", Base64.getEncoder().encodeToString(bytes));
+      if (sheet != null && !sheet.isBlank()) data.put("sheet", sheet.strip());
+    } else if (ext.isEmpty() || List.of(".csv", ".tsv", ".txt", ".json").contains(ext)) {
+      data.put("kind", "text");
+      data.put("text", new String(bytes, StandardCharsets.UTF_8));
+    } else {
+      throw bad("data_unsupported", "Send an Excel workbook (.xlsx), a CSV or TSV file, or JSON.");
+    }
+    return queueData(userId, doc, data, namePattern, name, fields, 0);
+  }
+
+  private GenerationResponse queueData(UUID userId, DocumentAccess doc, Map<String, Object> data, String fileName, String name,
+      Map<String, String> fields, int total) {
+    if (fileName != null && fileName.length() > 200) throw bad("file_name_invalid", "fileName can be at most 200 characters.");
+    if (name != null && name.length() > 200) throw bad("name_invalid", "name can be at most 200 characters.");
+    if (fields != null && (fields.size() > 200 || fields.entrySet().stream()
+        .anyMatch(e -> e.getKey() == null || e.getValue() == null || e.getKey().length() > 100 || e.getValue().length() > 200))) {
+      throw bad("fields_invalid", "fields maps a field name to the column (or record key) that fills it.");
+    }
+    String content = jdbc.queryForObject("select content::text from documents where id = ?", String.class, doc.id());
+    String jobName = blankToNull(name);
+    LayoutJob job = new LayoutJob(content, data, blankToNull(fileName), jobName, fields == null ? Map.of() : fields, props.maxRecords());
+    String shown = jobName != null ? safeFileName(jobName, "Documents")
+        : safeFileName(doc.name() + (total > 0 ? " (" + total + (total == 1 ? " document)" : " documents)") : ""), "Documents");
+    return queue(userId, doc, DATA, job, shown, total);
+  }
+
+  /** Stores the job's input in a new date folder and queues it. */
+  private GenerationResponse queue(UUID userId, DocumentAccess doc, String inputName, Object input, String name, int total) {
     Integer pending = jdbc.queryForObject(
         "select count(*) from generation_jobs where created_by = ? and status in ('QUEUED', 'RUNNING')", Integer.class, userId);
     if (pending != null && pending >= props.maxPendingPerUser()) {
@@ -94,21 +170,31 @@ public class GenerationService {
     Path jobDir = storage().resolve(dir);
     try {
       Files.createDirectories(jobDir);
-      try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(jobDir.resolve(INPUT)), 1 << 16)) {
-        json.writeValue(out, req);
+      try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(jobDir.resolve(inputName)), 1 << 16)) {
+        json.writeValue(out, input);
       }
       jdbc.update("""
           insert into generation_jobs (id, organization_id, workspace_id, document_id, created_by, name, document_name,
                                        status, total, storage_dir, created_at)
           values (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)""",
-          id, doc.organizationId(), doc.workspaceId(), doc.id(), userId, safeFileName(req.name(), "Documents"),
-          truncate(doc.name(), 200), req.records().size(), dir, Timestamp.from(now));
+          id, doc.organizationId(), doc.workspaceId(), doc.id(), userId, name,
+          truncate(doc.name(), 200), total, dir, Timestamp.from(now));
     } catch (IOException | RuntimeException e) {
       deleteTree(jobDir);
-      if (e instanceof ApiException a) throw a;
+      if (e instanceof ApiException x) throw x;
+      log.warn("A generation job couldn't be saved", e);
       throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "generation_not_saved", "The job couldn't be saved. Please try again.");
     }
     return get(userId, id);
+  }
+
+  private ApiException dataTooLarge() {
+    return new ApiException(HttpStatus.CONTENT_TOO_LARGE, "data_too_large",
+        "The data can be at most " + (props.maxDataBytes() / (1024 * 1024)) + " MB.");
+  }
+
+  private static String blankToNull(String s) {
+    return s == null || s.isBlank() ? null : s.strip();
   }
 
   // ── read ──────────────────────────────────────────────────────────
@@ -212,7 +298,7 @@ public class GenerationService {
 
   // ── validation ────────────────────────────────────────────────────
 
-  private void validate(GenerateRequest req) {
+  void validate(GenerateRequest req) {
     if (req.records().size() > props.maxRecords()) {
       throw bad("too_many_records", "At most " + props.maxRecords() + " documents can be generated in one job.");
     }

@@ -45,7 +45,7 @@ public class SecurityConfig {
             .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login",
                 "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
             /* The editor's own files (when this process serves the built app). */
-            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/*.ico", "/*.png", "/*.svg",
+            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/layout.html", "/assets/**", "/*.ico", "/*.png", "/*.svg",
                 "/*.webmanifest", "/*.txt").permitAll()
             .anyRequest().authenticated())
         .headers(h -> h

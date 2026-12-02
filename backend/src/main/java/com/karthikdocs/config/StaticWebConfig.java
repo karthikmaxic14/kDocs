@@ -32,7 +32,7 @@ public class StaticWebConfig implements WebMvcConfigurer {
     registry.addResourceHandler("/assets/**")
         .addResourceLocations(location + "assets/")
         .setCacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable());
-    registry.addResourceHandler("/*.ico", "/*.png", "/*.svg", "/*.webmanifest", "/*.txt", "/index.html")
+    registry.addResourceHandler("/*.ico", "/*.png", "/*.svg", "/*.webmanifest", "/*.txt", "/index.html", "/layout.html")
         .addResourceLocations(location)
         .setCacheControl(CacheControl.noCache());
   }

@@ -20,6 +20,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param renderTimeout      one PDF
  * @param keepResultsFor     a finished job's files are deleted after this (the job stays listed, as expired)
  * @param maxAttempts        a job interrupted by a restart is picked up again at most this many times
+ * @param maxDataBytes       a data file (Excel, CSV, JSON) sent through the API
+ * @param layoutTimeout      laying out one API job's documents on the server (all of its records)
  */
 @ConfigurationProperties("app.generation")
 public record GenerationProperties(
@@ -33,4 +35,6 @@ public record GenerationProperties(
     @DefaultValue("3s") Duration pollInterval,
     @DefaultValue("90s") Duration renderTimeout,
     @DefaultValue("30d") Duration keepResultsFor,
-    @DefaultValue("3") int maxAttempts) {}
+    @DefaultValue("3") int maxAttempts,
+    @DefaultValue("10485760") long maxDataBytes,
+    @DefaultValue("10m") Duration layoutTimeout) {}

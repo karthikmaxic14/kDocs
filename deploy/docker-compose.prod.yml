@@ -50,7 +50,8 @@ services:
       - generated-files:/data/generation
 
   # HTML → PDF with headless Chromium, for "Generate from data". Internal only: no ports.
-  # Each PDF renders with JavaScript off and all network requests refused.
+  # Each PDF renders with JavaScript off and all network requests refused. Jobs sent through the
+  # API (data, no pages) are first laid out with the app's own layout page (only the app's files load).
   renderer:
     build:
       context: ../renderer
@@ -58,6 +59,7 @@ services:
     restart: unless-stopped
     environment:
       CONCURRENCY: ${RENDERER_CONCURRENCY:-2}
+      LAYOUT_URL: http://app:8080/layout.html
     # Chromium needs memory per PDF in flight; keep it from starving the database.
     mem_limit: ${RENDERER_MEMORY:-1g}
     init: true

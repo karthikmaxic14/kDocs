@@ -13,4 +13,10 @@ export default defineConfig({
     open: true,
     proxy: { '/api': { target: apiTarget, changeOrigin: false } },
   },
+  build: {
+    rollupOptions: {
+      /* The app, and the page the PDF renderer lays out API-made documents with. */
+      input: { main: 'index.html', layout: 'layout.html' },
+    },
+  },
 });

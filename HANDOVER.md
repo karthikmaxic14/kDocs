@@ -399,9 +399,15 @@ Every item below was verified in the running app (headless Edge driven by playwr
     - `GenerationWorker` is the scheduled worker: it claims a job with `FOR UPDATE SKIP LOCKED`, re-queues jobs after a restart, and runs an hourly expiry.
     - `GzipRequestFilter` handles compressed uploads, capped once unpacked.
     - `PdfRenderer` is the client for `renderer/server.mjs`.
-    - Table `generation_jobs` (V5). Files go in `<storage-dir>/yyyy/mm/dd/<job id>/`.
-    - Tests: `GenerationIntegrationTests` (10), against a fake renderer.
-- **Not built yet:** saved generation "flows" (template + mapping, rerun later), jobs started from an API without a browser (the renderer would load the editor's layout itself), scheduled runs at a set time, email delivery.
+    - Table `generation_jobs` (V5; V6 lets `total` be 0 until an API job is laid out). Files go in `<storage-dir>/yyyy/mm/dd/<job id>/`.
+    - Tests: `GenerationIntegrationTests` (13), against a fake renderer.
+  - **From the API** (`POST /api/v1/generations`: template id + JSON records or an Excel/CSV/JSON file; reference in `docs/GENERATION-API.md`):
+    - The service stores the template's draft and the data as `data.json.gz`. The worker sends them to the renderer's `POST /layout`, which opens `layout.html` (served by the app; `src/layout/main.jsx` mounts the editor with an in-memory storage) and calls `window.kdLayout(job)`.
+    - The editor's `onAutomationReady({ generate })` prop exposes `automate()`: read the data (same `readXlsx` / `parseRecords`), match with `autoMatch` (+ `fields`), refuse unmatched fields, lay out each record with `snapshotPages`, and pack with `packJob` — the same functions the Generate button uses.
+    - The result is written as `input.json.gz` and the job continues like a browser one. Checked: the page HTML of 30 Excel rows was identical to what the browser sent.
+    - The layout page runs JavaScript: the renderer lets through only GET requests to the app's origin (not `/api/`), and the app's CSP allows only its own scripts.
+    - Auth is the normal sign-in token for now; API keys for other systems are not built yet.
+- **Not built yet:** saved generation "flows" (template + mapping, rerun later), API keys (machine sign-in, per workspace), a completion webhook, scheduled runs at a set time, email delivery.
 - **Layout:** Page setup shows only under the Outline tab, so the Variables list gets the full height.
 - **Gotcha:** this module defines its own `CSS` constant (the stylesheet string), which hides the browser's global `CSS`. Use `window.CSS` for browser CSS APIs.
 

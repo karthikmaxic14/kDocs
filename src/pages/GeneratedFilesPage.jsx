@@ -169,9 +169,10 @@ export default function GeneratedFilesPage() {
                       <div className="kd-job-meta">
                         <span>{time(j.createdAt)}</span>
                         <span>from <a href={`#/doc/${j.documentId}`}>{j.documentName || "a document"}</a></span>
-                        <span>{j.total} PDF {j.total === 1 ? "file" : "files"}{j.sizeBytes > 0 && ` · ${bytes(j.sizeBytes)}`}</span>
+                        {j.total > 0 && <span>{j.total} PDF {j.total === 1 ? "file" : "files"}{j.sizeBytes > 0 && ` · ${bytes(j.sizeBytes)}`}</span>}
                       </div>
-                      {j.status === "RUNNING" && (
+                      {j.status === "RUNNING" && j.total === 0 && <div className="kd-job-state">Reading the data and laying the documents out…</div>}
+                      {j.status === "RUNNING" && j.total > 0 && (
                         <div className="kd-job-progress">
                           <div className="kd-job-bar" role="progressbar" aria-valuemin={0} aria-valuemax={j.total} aria-valuenow={j.done}
                             aria-label={`${j.done} of ${j.total} made`}><span style={{ width: `${pct}%` }} /></div>

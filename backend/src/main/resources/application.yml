@@ -33,6 +33,11 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  servlet:
+    multipart:
+      # Data files for POST /api/v1/generations (app.generation.max-data-bytes checks the file itself).
+      max-file-size: 11MB
+      max-request-size: 12MB
 
 management:
   endpoints:
@@ -86,3 +91,5 @@ app:
     max-records: 500
     # A finished job's files are deleted after this; the job stays listed as expired.
     keep-results-for: ${APP_GENERATION_KEEP_FOR:30d}
+    # A data file sent through the API (POST /api/v1/generations); spring.servlet.multipart allows a little more.
+    max-data-bytes: 10485760

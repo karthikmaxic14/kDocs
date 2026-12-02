@@ -123,6 +123,9 @@ public class GenerationWorker {
     AtomicBoolean stop = new AtomicBoolean();
     long t0 = System.nanoTime();
     try {
+      if (!Files.exists(dir.resolve(GenerationService.INPUT)) && Files.exists(dir.resolve(GenerationService.DATA))) {
+        layOut(job, dir);
+      }
       GenerateRequest req;
       try (InputStream in = new GZIPInputStream(Files.newInputStream(dir.resolve(GenerationService.INPUT)), 1 << 16)) {
         req = json.readValue(in, GenerateRequest.class);
@@ -170,8 +173,8 @@ public class GenerationWorker {
       if (updated == 0) throw new Stopped();
       Files.deleteIfExists(dir.resolve(GenerationService.INPUT));
       audit.record(job.organizationId(), job.userId(), "document.generated", "document", job.documentId(),
-          Map.of("documents", job.total(), "job", job.id().toString()));
-      log.info("Generation job {} done: {} PDF(s), {} KB, {} ms", job.id(), job.total(), size / 1024, (System.nanoTime() - t0) / 1_000_000);
+          Map.of("documents", names.size(), "job", job.id().toString()));
+      log.info("Generation job {} done: {} PDF(s), {} KB, {} ms", job.id(), names.size(), size / 1024, (System.nanoTime() - t0) / 1_000_000);
     } catch (Throwable e) {
       if (e instanceof Stopped || stopping) {
         if (!stopping) {
@@ -180,17 +183,42 @@ public class GenerationWorker {
         }
         return;                                       // shutting down: recover() queues it again on the next start
       }
-      String message = e instanceof PdfRenderer.RenderException ? e.getMessage() : "The PDF files couldn't be made.";
+      String message = e instanceof PdfRenderer.RenderException || e instanceof com.karthikdocs.common.error.ApiException
+          ? e.getMessage() : "The PDF files couldn't be made.";
       jdbc.update("update generation_jobs set status = 'FAILED', error = ?, finished_at = ? where id = ? and status = 'RUNNING'",
           message, Timestamp.from(clock.instant()), job.id());
       removePdfs(dir);
       try {
         Files.deleteIfExists(dir.resolve(GenerationService.INPUT));
+        Files.deleteIfExists(dir.resolve(GenerationService.DATA));
       } catch (IOException ignored) {
         // removed with the job
       }
       log.warn("Generation job {} failed: {}", job.id(), e.toString());
     }
+  }
+
+  /**
+   * An API job: the renderer's layout page reads the data and lays every record out, as the
+   * editor does for the Generate button; the result becomes the job's input, as if a browser
+   * had sent it. Checked like any upload.
+   */
+  private void layOut(Claimed job, Path dir) throws IOException {
+    GenerationDtos.LayoutJob data;
+    try (InputStream in = new GZIPInputStream(Files.newInputStream(dir.resolve(GenerationService.DATA)), 1 << 16)) {
+      data = json.readValue(in, GenerationDtos.LayoutJob.class);
+    }
+    GenerateRequest laid = renderer.layout(data);
+    generations.validate(laid);
+    Path tmp = dir.resolve(GenerationService.INPUT + ".tmp");
+    try (java.io.OutputStream out = new java.util.zip.GZIPOutputStream(Files.newOutputStream(tmp), 1 << 16)) {
+      json.writeValue(out, laid);
+    }
+    Files.move(tmp, dir.resolve(GenerationService.INPUT), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    Files.deleteIfExists(dir.resolve(GenerationService.DATA));
+    jdbc.update("update generation_jobs set total = ?, name = ? where id = ? and status = 'RUNNING'",
+        laid.records().size(), GenerationService.safeFileName(laid.name(), "Documents"), job.id());
   }
 
   /** The renderer may restart or be busy for a moment: one more try per PDF. */

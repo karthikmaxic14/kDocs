@@ -195,6 +195,8 @@ Before opening sign-up to the public (not built yet):
 4. The PDFs are kept in date folders, `/data/generation/<yyyy>/<mm>/<dd>/<job id>/`, on the `generated-files` volume.
 5. **Generated files** (top bar) lists the person's jobs by day, with progress. Each job offers its PDFs one by one or as a ZIP.
 
+**From the API** (`POST /api/v1/generations` with a template id and JSON records or an Excel/CSV file; see [GENERATION-API.md](GENERATION-API.md)): no browser laid the pages out, so the worker first asks the renderer to. The renderer opens the app's own layout page (`LAYOUT_URL`, `http://app:8080/layout.html`), which is the editor itself, and so produces exactly the pages the Generate button would. That page runs JavaScript, but only GET requests for the app's own files get through (never `/api/`), and the app's Content-Security-Policy allows only its own scripts. Laying out takes about 1–4 s per job plus a fraction of a second per record.
+
 **Jobs:**
 - **Who sees them:** only the person who made a job can see it.
 - **How many:** at most 5 waiting or running per person, and 500 rows per job.
